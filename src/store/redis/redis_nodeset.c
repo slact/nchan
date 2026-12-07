@@ -3479,6 +3479,12 @@ ngx_int_t nodeset_connect_all(void) {
   nchan_stats_worker_incr(redis_unhealthy_upstreams, redis_nodeset_count);
   for(i=0; i<redis_nodeset_count; i++) {
     ns = &redis_nodeset[i];
+    //these timers were set up while the config was parsed, when ngx_cycle was still the previous cycle.
+    // After a reload, that cycle and its log are freed, so they need this cycle's log.
+    ns->status_check_ev.log = ngx_cycle->log;
+    ns->cluster.check_ev.log = ngx_cycle->log;
+    ns->node_stats.cleanup_timer.log = ngx_cycle->log;
+    ns->chanhead_reaper.timer.log = ngx_cycle->log;
     nodeset_connect(ns);
   }
   return NGX_OK;
