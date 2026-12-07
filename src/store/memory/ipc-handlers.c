@@ -919,17 +919,14 @@ static void receive_subscriber_keepalive(ngx_int_t sender, sub_keepalive_data_t 
       d->reply_action = KA_REPLY_UNHOOK_NORENEW;
     }
     else if(head->status != READY && head->status != STUBBED) {
-      if(head->status == WAITING && head->foreign_owner_ipc_sub == NULL) {
-        //wrong-status head. don't renew, get rid of this chanhead
-        nchan_memstore_publish_generic(head, NULL, NGX_HTTP_SERVICE_UNAVAILABLE, NULL);
-        nchan_memstore_force_delete_channel(d->shm_chid, NULL, NULL);
-        d->reply_action = KA_REPLY_UNHOOK_NORENEW;
+      //wrong-status head. kick out its subscribers and drop this subscription.
+      //This isn't the channel owner, so it can't delete the channel (and d->shm_chid is already freed).
+      nchan_memstore_publish_generic(head, NULL, NGX_HTTP_SERVICE_UNAVAILABLE, NULL);
+      if(head->foreign_owner_ipc_sub == d->ipc_sub) {
+        //the owner dequeues it and tells us we're unsubscribed, and this chanhead gets gc'd as usual
+        d->reply_action = KA_REPLY_NORENEW;
       }
       else {
-        //something's gone extra weird. 
-        //kick out these subs, delete chanhead... just in case
-        nchan_memstore_publish_generic(head, NULL, NGX_HTTP_SERVICE_UNAVAILABLE, NULL);
-        nchan_memstore_force_delete_channel(d->shm_chid, NULL, NULL);
         d->reply_action = KA_REPLY_UNHOOK_NORENEW;
       }
     }

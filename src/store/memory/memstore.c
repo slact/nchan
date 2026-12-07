@@ -671,10 +671,17 @@ static ngx_int_t chanhead_push_message(memstore_channel_head_t *ch, store_messag
  * channels are disconnected right away, same as without this setting.
  */
 #define MEMSTORE_LINGER_CHECK_INTERVAL 1000
+//how long these workers keep messages they've already passed on. No new subscribers can reach them,
+// so they only need messages their current subscribers might still be catching up to.
+#define MEMSTORE_LINGER_MSG_KEEP_SEC 10
 
 static ngx_flag_t       keep_subscribers_on_reload = 0;
 static ngx_event_t      linger_timer;
 static unsigned         linger_started = 0;
+
+static int memstore_worker_lingering(void) {
+  return linger_started && nchan_worker_linger;
+}
 
 static int memstore_chanhead_reachable_after_reload(memstore_channel_head_t *ch) {
   return ch->cf && ch->cf->redis.enabled && ch->cf->redis.storage_mode >= REDIS_MODE_DISTRIBUTED;
@@ -711,6 +718,16 @@ static void memstore_linger_disconnect_unreachable_subscribers(void) {
     nchan_log_notice("disconnected %i subscriber%s to channels that don't use Redis in distributed or nostore mode", disconnected, disconnected == 1 ? "" : "s");
   }
   nchan_log_notice("keeping %i subscriber%s connected after reload", kept, kept == 1 ? "" : "s");
+}
+
+static void memstore_linger_trim_messages(void) {
+  memstore_channel_head_t   *cur, *tmp;
+  //the new workers keep their own message buffers in the same shared memory
+  HASH_ITER(hh, mpt->hash, cur, tmp) {
+    if(cur->owner == cur->slot && cur->shared) {
+      memstore_chanhead_messages_gc(cur);
+    }
+  }
 }
 
 static int memstore_generation_done_lingering(void) {
@@ -757,6 +774,8 @@ static void memstore_linger_timer_handler(ngx_event_t *ev) {
     }
     memstore_linger_disconnect_unreachable_subscribers();
   }
+  
+  memstore_linger_trim_messages();
   
   subscribers = memstore_local_subscriber_count();
   shdata->procslot_linger[memstore_procslot_index].subscribers = subscribers;
@@ -2047,6 +2066,16 @@ static ngx_int_t chanhead_messages_gc_custom(memstore_channel_head_t *ch, ngx_in
     next = cur->next;
     chanhead_delete_message(ch, cur);
     cur = next;
+  }
+  
+  if(memstore_worker_lingering()) {
+    //keep the newest message, and any recent ones
+    while(cur != NULL && cur != ch->msg_last && now - cur->msg->id.time > MEMSTORE_LINGER_MSG_KEEP_SEC) {
+      tried_count++;
+      next = cur->next;
+      chanhead_delete_message(ch, cur);
+      cur = next;
+    }
   }
   DBG("message GC results: started with %i, walked %i, deleted %i msgs", started_count, tried_count, deleted_count);
   validate_chanhead_messages(ch);

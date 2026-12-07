@@ -137,7 +137,17 @@ static void reset_timer(sub_data_t *data) {
 
 ngx_int_t memstore_ipc_subscriber_keepalive_renew(subscriber_t *sub) {
   sub_data_t *d = internal_subscriber_get_privdata(sub);
-  reset_timer(d);
+  if(sub->enqueued) {
+    reset_timer(d);
+  }
+  return NGX_OK;
+}
+
+static ngx_int_t sub_destroy(ngx_int_t status, void *ptr, sub_data_t *d) {
+  //a keepalive renewal can re-arm the timer after a dequeue. It must not outlive the subscriber.
+  if(d->timeout_ev.timer_set) {
+    ngx_del_timer(&d->timeout_ev);
+  }
   return NGX_OK;
 }
 
@@ -169,7 +179,7 @@ subscriber_t *memstore_ipc_subscriber_create(ngx_int_t originator_slot, ngx_str_
   subscriber_t               *sub;
   
   assert(originator_slot != memstore_slot());
-  sub = internal_subscriber_create_init(&sub_name, cf, sizeof(*d), (void **)&d, (callback_pt )sub_enqueue, (callback_pt )sub_dequeue, (callback_pt )sub_respond_message, (callback_pt )sub_respond_status, (callback_pt )sub_respond_notice, NULL);
+  sub = internal_subscriber_create_init(&sub_name, cf, sizeof(*d), (void **)&d, (callback_pt )sub_enqueue, (callback_pt )sub_dequeue, (callback_pt )sub_respond_message, (callback_pt )sub_respond_status, (callback_pt )sub_respond_notice, (callback_pt )sub_destroy);
   
   sub->last_msgid = newest_msgid;
   sub->destroy_after_dequeue = 1;
