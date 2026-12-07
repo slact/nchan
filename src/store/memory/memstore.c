@@ -2,6 +2,9 @@
 
 #include <signal.h> 
 #include <assert.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include "uthash.h"
 #include "store.h"
 #include <util/shmem.h>
@@ -675,9 +678,13 @@ static ngx_int_t chanhead_push_message(memstore_channel_head_t *ch, store_messag
 // so they only need messages their current subscribers might still be catching up to.
 #define MEMSTORE_LINGER_MSG_KEEP_SEC 10
 
+#define MEMSTORE_LINGER_HEAP_TRIM_INTERVAL_SEC 5
+
 static ngx_flag_t       keep_subscribers_on_reload = 0;
 static ngx_event_t      linger_timer;
 static unsigned         linger_started = 0;
+static ngx_int_t        linger_heap_trim_subscribers = NGX_MAX_INT_T_VALUE;
+static time_t           linger_heap_trim_time = 0;
 
 static int memstore_worker_lingering(void) {
   return linger_started && nchan_worker_linger;
@@ -779,6 +786,15 @@ static void memstore_linger_timer_handler(ngx_event_t *ev) {
   
   subscribers = memstore_local_subscriber_count();
   shdata->procslot_linger[memstore_procslot_index].subscribers = subscribers;
+  
+#if defined(__GLIBC__)
+  //the memory used by subscribers that have since left otherwise stays with this worker until it exits
+  if(subscribers < linger_heap_trim_subscribers && ngx_time() - linger_heap_trim_time >= MEMSTORE_LINGER_HEAP_TRIM_INTERVAL_SEC) {
+    malloc_trim(0);
+    linger_heap_trim_subscribers = subscribers;
+    linger_heap_trim_time = ngx_time();
+  }
+#endif
   
   if(!memstore_generation_done_lingering()) {
     ngx_add_timer(ev, MEMSTORE_LINGER_CHECK_INTERVAL);
