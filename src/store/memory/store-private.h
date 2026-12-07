@@ -115,15 +115,29 @@ struct nchan_reloading_channel_s {
 };
 
 #define NCHAN_INVALID_SLOT           -1
+#define NCHAN_LINGER_UNREPORTED      -1
+
+typedef struct {
+  //each worker generation gets a contiguous range of procslots. These are indexed by the start of that range.
+  ngx_atomic_int_t                   workers_alive;
+  ngx_atomic_int_t                   linger_done;
+} memstore_procslot_range_t;
+
+typedef struct {
+  //per procslot, for workers kept running after a reload (nchan_keep_subscribers_on_reload)
+  ngx_atomic_int_t                   pid;
+  ngx_atomic_int_t                   subscribers; //NCHAN_LINGER_UNREPORTED until the worker reports them
+} memstore_procslot_linger_t;
 
 typedef struct {
   nchan_reloading_channel_t         *rlch;
   ngx_atomic_int_t                   procslot[NGX_MAX_PROCESSES];
+  memstore_procslot_range_t          procslot_range[NGX_MAX_PROCESSES];
+  memstore_procslot_linger_t         procslot_linger[NGX_MAX_PROCESSES];
   ngx_atomic_int_t                   max_workers;
   ngx_atomic_int_t                   old_max_workers;
   ngx_atomic_int_t                   total_active_workers;
   ngx_atomic_int_t                   current_active_workers;
-  ngx_atomic_int_t                   reloading;
   ngx_atomic_uint_t                  generation;
   ngx_atomic_uint_t                  subscriber_info_response_id;
   

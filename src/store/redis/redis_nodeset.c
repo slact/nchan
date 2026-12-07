@@ -893,7 +893,7 @@ static void ping_command_callback(redisAsyncContext *ac, void *rep, void *privda
 static void node_ping_event(ngx_event_t *ev) {
   redis_node_t       *node = ev->data;
   redis_nodeset_t    *ns = node->nodeset;
-  if(!ev->timedout || ngx_exiting || ngx_quit)
+  if(!ev->timedout || nchan_worker_exiting())
     return;
   
   node_log_debug(node, "node ping event");
@@ -919,7 +919,7 @@ static void node_ping_event(ngx_event_t *ev) {
 static void node_command_timeout_check_event(ngx_event_t *ev) {
   redis_node_t       *node = ev->data;
   redis_nodeset_t    *ns = node->nodeset;
-  if(!ev->timedout || ngx_exiting || ngx_quit)
+  if(!ev->timedout || nchan_worker_exiting())
     return;
   
   long long prev_sent = node->timeout.prev_sent;
@@ -1109,7 +1109,7 @@ error:
 }
 
 static void nodeset_cluster_check_event(ngx_event_t *ev) {
-  if(!ev->timedout || ngx_exiting || ngx_quit)
+  if(!ev->timedout || nchan_worker_exiting())
     return;
   
   redis_nodeset_t    *ns = ev->data;
@@ -1939,7 +1939,7 @@ static void redis_nginx_unexpected_disconnect_event_handler(const redisAsyncCont
       //which_ctx = "unknown";
     }
     
-    if(node->state >= REDIS_NODE_READY && !ngx_exiting && !ngx_quit) {
+    if(node->state >= REDIS_NODE_READY && !nchan_worker_exiting()) {
       if(ac->err) {
         node_log_error(node, "connection lost: %s.", ac->errstr);
       }

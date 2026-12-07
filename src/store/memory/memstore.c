@@ -64,6 +64,10 @@ typedef struct {
 
 
 ngx_int_t                         memstore_procslot_offset = 0;
+//number of workers in this worker's generation. Unlike shdata->max_workers, it isn't changed by a reload.
+static ngx_int_t                  memstore_generation_workers = 0;
+//this worker's index into shdata->procslot
+static ngx_int_t                  memstore_procslot_index = NCHAN_INVALID_SLOT;
 static nchan_loc_conf_t           default_multiconf;
 
 static ngx_int_t nchan_memstore_store_msg_ready_to_reap_generic(store_message_t *smsg, uint8_t respect_expire, uint8_t force) {
@@ -399,7 +403,7 @@ ngx_int_t memstore_str_owner(ngx_str_t *str) {
   uint32_t        h;
   ngx_int_t       workers;
   
-  workers = shdata->max_workers;
+  workers = memstore_generation_workers;
   h = ngx_crc32_short(str->data, str->len);
 #if FAKESHARD
   #ifdef ONE_FAKE_CHANNEL_OWNER
@@ -424,7 +428,7 @@ ngx_int_t memstore_str_owner(ngx_str_t *str) {
 }
 
 ngx_int_t nchan_nginx_worker_procslot(ngx_int_t worker_number) {
-  if( worker_number < 0 || worker_number > shdata->max_workers) {
+  if( worker_number < 0 || worker_number > memstore_generation_workers) {
     return NGX_ERROR;
   }
   return shdata->procslot[worker_number + memstore_procslot_offset];
@@ -559,8 +563,6 @@ static ngx_int_t initialize_shm(ngx_shm_zone_t *zone, void *data) {
     shdata->subscriber_info_response_id = 1;
     shdata->total_active_workers = 0;
     shdata->current_active_workers = 0;
-    shdata->reloading = 0;
-    
     
     for(i=0; i< NGX_MAX_PROCESSES; i++) {
       shdata->procslot[i]=NCHAN_INVALID_SLOT;
@@ -661,6 +663,127 @@ static void memstore_reap_chanhead(memstore_channel_head_t *ch) {
 static store_message_t *create_shared_message(nchan_msg_t *m, ngx_int_t msg_already_in_shm);
 static ngx_int_t chanhead_push_message(memstore_channel_head_t *ch, store_message_t *msg);
 
+/* nchan_keep_subscribers_on_reload:
+ * after a reload, the previous generation of workers keeps running for as long as any of them have subscribers.
+ * The whole generation stays up together, because its workers pass messages to each other's subscribers
+ * through each channel's owner.
+ * The new workers' publishers can only reach these subscribers through Redis pubsub, so subscribers to all other
+ * channels are disconnected right away, same as without this setting.
+ */
+#define MEMSTORE_LINGER_CHECK_INTERVAL 1000
+
+static ngx_flag_t       keep_subscribers_on_reload = 0;
+static ngx_event_t      linger_timer;
+static unsigned         linger_started = 0;
+
+static int memstore_chanhead_reachable_after_reload(memstore_channel_head_t *ch) {
+  return ch->cf && ch->cf->redis.enabled && ch->cf->redis.storage_mode >= REDIS_MODE_DISTRIBUTED;
+}
+
+static ngx_int_t memstore_local_subscriber_count(void) {
+  memstore_channel_head_t   *cur, *tmp;
+  ngx_int_t                  count = 0;
+  HASH_ITER(hh, mpt->hash, cur, tmp) {
+    count += cur->sub_count - cur->internal_sub_count;
+  }
+  return count;
+}
+
+static void memstore_linger_disconnect_unreachable_subscribers(void) {
+  memstore_channel_head_t   *cur, *tmp;
+  ngx_int_t                  local_subs, kept = 0, disconnected = 0;
+  
+  HASH_ITER(hh, mpt->hash, cur, tmp) {
+    local_subs = cur->sub_count - cur->internal_sub_count;
+    if(local_subs <= 0) {
+      continue;
+    }
+    if(memstore_chanhead_reachable_after_reload(cur)) {
+      kept += local_subs;
+    }
+    else {
+      disconnected += local_subs;
+      cur->spooler.fn->broadcast_status(&cur->spooler, NGX_HTTP_GONE, &NCHAN_HTTP_STATUS_410);
+    }
+  }
+  
+  if(disconnected > 0) {
+    nchan_log_notice("disconnected %i subscriber%s to channels that don't use Redis in distributed or nostore mode", disconnected, disconnected == 1 ? "" : "s");
+  }
+  nchan_log_notice("keeping %i subscriber%s connected after reload", kept, kept == 1 ? "" : "s");
+}
+
+static int memstore_generation_done_lingering(void) {
+  memstore_procslot_range_t   *range = &shdata->procslot_range[memstore_procslot_offset];
+  memstore_procslot_linger_t  *linger;
+  ngx_int_t                    i;
+  
+  if(range->linger_done) {
+    return 1;
+  }
+  
+  for(i = memstore_procslot_offset; i < memstore_procslot_offset + memstore_generation_workers; i++) {
+    linger = &shdata->procslot_linger[i];
+    if(linger->subscribers == 0) {
+      continue;
+    }
+    if(linger->pid == 0 || (kill(linger->pid, 0) == -1 && ngx_errno == NGX_ESRCH)) {
+      //that worker isn't running anymore. It probably crashed.
+      continue;
+    }
+    return 0;
+  }
+  
+  //once the generation is done, it's done. Any of its workers that got a subscriber in the meantime
+  // must not keep running without the rest of its generation.
+  range->linger_done = 1;
+  return 1;
+}
+
+static void memstore_linger_timer_handler(ngx_event_t *ev) {
+  ngx_int_t     subscribers;
+  
+  if(!ngx_exiting) {
+    ngx_add_timer(ev, MEMSTORE_LINGER_CHECK_INTERVAL);
+    return;
+  }
+  
+  if(!linger_started) {
+    linger_started = 1;
+    if((uint16_t )shdata->generation == memstore_worker_generation) {
+      //it's a shutdown, not a reload. There are no new workers for subscribers to reconnect to.
+      nchan_worker_linger = 0;
+      return;
+    }
+    memstore_linger_disconnect_unreachable_subscribers();
+  }
+  
+  subscribers = memstore_local_subscriber_count();
+  shdata->procslot_linger[memstore_procslot_index].subscribers = subscribers;
+  
+  if(!memstore_generation_done_lingering()) {
+    ngx_add_timer(ev, MEMSTORE_LINGER_CHECK_INTERVAL);
+    return;
+  }
+  
+  if(subscribers > 0) {
+    nchan_log_notice("the rest of this worker generation has no subscribers left. Disconnecting the remaining %i.", subscribers);
+  }
+  else {
+    nchan_log_notice("no subscribers left from before the reload");
+  }
+  nchan_worker_linger = 0;
+}
+
+static void memstore_linger_start_timer(void) {
+  ngx_memzero(&linger_timer, sizeof(linger_timer));
+  nchan_init_timer(&linger_timer, memstore_linger_timer_handler, NULL);
+  //this is the timer that keeps the worker from exiting
+  linger_timer.cancelable = 0;
+  ngx_add_timer(&linger_timer, MEMSTORE_LINGER_CHECK_INTERVAL);
+  nchan_worker_linger = 1;
+}
+
 static ngx_int_t nchan_store_init_worker(ngx_cycle_t *cycle) {
   ngx_core_conf_t    *ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
   ngx_int_t           workers = ccf->worker_processes;
@@ -694,7 +817,7 @@ static ngx_int_t nchan_store_init_worker(ngx_cycle_t *cycle) {
   shdata->total_active_workers++;
   shdata->current_active_workers++;
   
-  for(i = memstore_procslot_offset; i < NGX_MAX_PROCESSES - memstore_procslot_offset; i++) {
+  for(i = memstore_procslot_offset; i < memstore_procslot_offset + memstore_generation_workers; i++) {
     if(shdata->procslot[i] == ngx_process_slot) {
       DBG("found my procslot (ngx_process_slot %i, procslot %i)", ngx_process_slot, i);
       procslot_found = 1;
@@ -702,6 +825,9 @@ static ngx_int_t nchan_store_init_worker(ngx_cycle_t *cycle) {
     }
   }
   assert(procslot_found == 1);
+  memstore_procslot_index = i;
+  shdata->procslot_linger[i].pid = ngx_pid;
+  shdata->procslot_linger[i].subscribers = NCHAN_LINGER_UNREPORTED;
   
   mpt->workers = workers;
   
@@ -715,6 +841,10 @@ static ngx_int_t nchan_store_init_worker(ngx_cycle_t *cycle) {
   DBG("shm: %p, shdata: %p", shm, shdata);
   shmtx_unlock(shm);
   
+  if(keep_subscribers_on_reload) {
+    memstore_linger_start_timer();
+  }
+  
   return NGX_OK;
 }
 
@@ -727,7 +857,7 @@ void memstore_fakesub_add(memstore_channel_head_t *head, ngx_int_t n) {
   }
   else {
     head->delta_fakesubs += n;
-    if(!head->delta_fakesubs_timer_ev.timer_set && !head->shutting_down && !ngx_exiting && !ngx_quit) {
+    if(!head->delta_fakesubs_timer_ev.timer_set && !head->shutting_down && !nchan_worker_exiting()) {
       //ERR("%V start fakesub timer", &head->id);
       ngx_add_timer(&head->delta_fakesubs_timer_ev, redis_fakesub_timer_interval);
     }
@@ -967,7 +1097,7 @@ static int count_channel_id(ngx_str_t *id) {
 
 static void delta_fakesubs_timer_handler(ngx_event_t *ev) {
   memstore_channel_head_t *head = (memstore_channel_head_t *)ev->data;
-  if(send_redis_fakesub_delta(head) && !ngx_exiting && !ngx_quit && ev->timedout) {
+  if(send_redis_fakesub_delta(head) && !nchan_worker_exiting() && ev->timedout) {
     ev->timedout = 0;
     ngx_add_timer(ev, redis_fakesub_timer_interval);
   }
@@ -1255,7 +1385,7 @@ ngx_int_t chanhead_gc_add(memstore_channel_head_t *ch, const char *reason) {
     ngx_atomic_fetch_add(&ch->shared->gc.outside_refcount, -1);
     ch->shared = NULL;
   }
-  if(ch->status == WAITING && !(ch->cf && ch->cf->redis.enabled) && !(ngx_exiting || ngx_quit)) {
+  if(ch->status == WAITING && !(ch->cf && ch->cf->redis.enabled) && !nchan_worker_exiting()) {
     ERR("tried adding WAITING chanhead %p %V to chanhead_gc. why?", ch, &ch->id);
     //don't gc it just yet.
     return NGX_OK;
@@ -1586,6 +1716,7 @@ static ngx_int_t nchan_store_init_module(ngx_cycle_t *cycle) {
 #if FAKESHARD
 
   shdata->max_workers = MAX_FAKE_WORKERS;
+  memstore_generation_workers = MAX_FAKE_WORKERS;
   
   
   memstore_data_t   *cur;
@@ -1599,10 +1730,6 @@ static ngx_int_t nchan_store_init_module(ngx_cycle_t *cycle) {
 #else
   ngx_int_t           count = 0;
   ngx_core_conf_t    *ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
-  
-  if(shdata->total_active_workers > 0) {
-    shdata->reloading += shdata->max_workers;
-  }
   
   shdata->old_max_workers = shdata->max_workers;
   shdata->max_workers = ccf->worker_processes;
@@ -1624,9 +1751,18 @@ static ngx_int_t nchan_store_init_module(ngx_cycle_t *cycle) {
   }
   if(count < shdata->max_workers) {
     ERR("Not enough free procslots?! Don't know what to do... :'(");
+    shmtx_unlock(shm);
     return NGX_ERROR;
   }
   memstore_procslot_offset = i + 1 - shdata->max_workers;
+  memstore_generation_workers = shdata->max_workers;
+  
+  shdata->procslot_range[memstore_procslot_offset].workers_alive = memstore_generation_workers;
+  shdata->procslot_range[memstore_procslot_offset].linger_done = 0;
+  for(i = memstore_procslot_offset; i < memstore_procslot_offset + memstore_generation_workers; i++) {
+    shdata->procslot_linger[i].pid = 0;
+    shdata->procslot_linger[i].subscribers = NCHAN_LINGER_UNREPORTED;
+  }
 
 #endif
   memstore_worker_generation = shdata->generation;
@@ -1669,6 +1805,8 @@ static ngx_int_t nchan_store_init_postconfig(ngx_conf_t *cf) {
     conf->redis_fakesub_timer_interval = REDIS_DEFAULT_FAKESUB_TIMER_INTERVAL;
   }
   redis_fakesub_timer_interval = conf->redis_fakesub_timer_interval;
+  ngx_conf_init_value(conf->keep_subscribers_on_reload, 0);
+  keep_subscribers_on_reload = conf->keep_subscribers_on_reload;
   
   shm = shm_create(&name, cf, conf->shm_size, initialize_shm, &ngx_nchan_module);
   nchan_store_memory_shmem = shm;
@@ -1677,12 +1815,14 @@ static ngx_int_t nchan_store_init_postconfig(ngx_conf_t *cf) {
 
 static void nchan_store_create_main_conf(ngx_conf_t *cf, nchan_main_conf_t *mcf) {
   mcf->shm_size=NGX_CONF_UNSET_SIZE;
+  mcf->keep_subscribers_on_reload=NGX_CONF_UNSET;
   mcf->redis_fakesub_timer_interval=NGX_CONF_UNSET_MSEC;
 }
 
 static void nchan_store_exit_worker(ngx_cycle_t *cycle) {
   memstore_channel_head_t            *cur, *tmp;
-  ngx_int_t                           i, my_procslot_index = NCHAN_INVALID_SLOT;
+  ngx_int_t                           i;
+  memstore_procslot_range_t          *range;
     
   DBG("exit worker %i  (slot %i)", ngx_pid, ngx_process_slot);
   
@@ -1721,23 +1861,18 @@ static void nchan_store_exit_worker(ngx_cycle_t *cycle) {
     shdata->old_max_workers = shdata->max_workers;
   }
   
-  shdata->reloading--;
-  
-  //don't care if this is 'inefficient', it only happens once per worker per load
-  for(i = memstore_procslot_offset; i < memstore_procslot_offset + shdata->old_max_workers; i++) {
-    if(ngx_process_slot == shdata->procslot[i]) {
-      my_procslot_index = i;
-      break;
-    }
-  }
-  if(my_procslot_index == NCHAN_INVALID_SLOT) {
+  if(memstore_procslot_index == NCHAN_INVALID_SLOT || shdata->procslot[memstore_procslot_index] != ngx_process_slot) {
     ERR("my procslot not found! I don't know what to do!");
     assert(0);
   }
   ipc_close(ipc, cycle);
   
-  if(shdata->reloading == 0) {
-    for(i = memstore_procslot_offset; i < memstore_procslot_offset + shdata->old_max_workers; i++) {
+  //the last worker of a generation to exit frees up the generation's procslots. With nchan_keep_subscribers_on_reload,
+  // several generations may be exiting at once, so this can't depend on what the other generations are doing.
+  range = &shdata->procslot_range[memstore_procslot_offset];
+  range->workers_alive--;
+  if(range->workers_alive == 0) {
+    for(i = memstore_procslot_offset; i < memstore_procslot_offset + memstore_generation_workers; i++) {
       shdata->procslot[i] = NCHAN_INVALID_SLOT;
     }
   }

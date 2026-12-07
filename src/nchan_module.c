@@ -36,6 +36,7 @@
 ngx_int_t           nchan_worker_processes;
 int                 nchan_stub_status_enabled = 0;
 int                 nchan_redis_stats_enabled = 0;
+ngx_flag_t          nchan_worker_linger = 0;
 
 
 static void nchan_publisher_body_handler(ngx_http_request_t *r);

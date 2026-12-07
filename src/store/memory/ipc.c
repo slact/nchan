@@ -181,7 +181,7 @@ static void ipc_record_alert_send_delay(ngx_uint_t delay) {
   delayed_sent_alerts_count ++;
   delayed_sent_alerts_delay += delay;
   nchan_stats_global_incr(total_ipc_send_delay, delay);
-  if(!send_alert_delay_log_timer.timer_set && !ngx_exiting && !ngx_quit) {
+  if(!send_alert_delay_log_timer.timer_set && !nchan_worker_exiting()) {
     ngx_add_timer(&send_alert_delay_log_timer, 1000);
   }
 }
@@ -340,6 +340,11 @@ ngx_int_t ipc_register_worker(ipc_t *ipc, ngx_cycle_t *cycle) {
       
       proc->c=c;
     }
+    
+    //these pipes are nchan's equivalent of nginx's own interprocess channel. Flagging them as such keeps
+    // worker_shutdown_timeout from 'closing' them by calling their read handler (which is NULL for write pipes)
+    c->read->channel = 1;
+    c->write->channel = 1;
   }
   return NGX_OK;
 }
@@ -390,7 +395,7 @@ static void ipc_record_alert_receive_delay(ngx_uint_t delay) {
   delayed_received_alerts_count ++;
   delayed_received_alerts_delay += delay;
   nchan_stats_global_incr(total_ipc_receive_delay, delay);
-  if(!receive_alert_delay_log_timer.timer_set && !ngx_exiting && !ngx_quit) {
+  if(!receive_alert_delay_log_timer.timer_set && !nchan_worker_exiting()) {
     ngx_add_timer(&receive_alert_delay_log_timer, 1000);
   }
 }
