@@ -367,9 +367,9 @@ CfCmd.new do
       group: "storage",
       tags: ['subscriber', 'redis'],
       value: [:on, :off],
-      default: :off,
+      default: :on,
       info: <<-EOS.gsub(/^ {8}/, '')
-        Keep subscribers connected through an Nginx reload. The previous workers keep running until all their subscribers have disconnected, while new connections go to the new workers. Only subscribers to channels that use Redis in `distributed` or `nostore` mode are kept, because that's the only way messages published to the new workers can reach them. Subscribers to other channels are disconnected right away, as they are without this setting.  
+        Keep subscribers connected through an Nginx reload. The previous workers keep running until all their subscribers have disconnected, while new connections go to the new workers. Only subscribers to channels that use Redis in `distributed` or `nostore` mode are kept, because that's the only way messages published to the new workers can reach them. Subscribers to other channels are disconnected right away, as they are without this setting. When no location uses Redis, there are no subscribers to keep, and the default leaves this off.  
         Kept subscribers stay on the configuration they connected with. Use `worker_shutdown_timeout` to limit how long the previous workers can keep running. The setting the previous workers were started with is the one that applies to them. This does not apply to `nginx -s quit` or to a binary upgrade.
       EOS
   

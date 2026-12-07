@@ -1805,7 +1805,8 @@ static ngx_int_t nchan_store_init_postconfig(ngx_conf_t *cf) {
     conf->redis_fakesub_timer_interval = REDIS_DEFAULT_FAKESUB_TIMER_INTERVAL;
   }
   redis_fakesub_timer_interval = conf->redis_fakesub_timer_interval;
-  ngx_conf_init_value(conf->keep_subscribers_on_reload, 0);
+  //on by default, but without Redis there are no subscribers it could keep
+  ngx_conf_init_value(conf->keep_subscribers_on_reload, global_redis_enabled);
   keep_subscribers_on_reload = conf->keep_subscribers_on_reload;
   
   shm = shm_create(&name, cf, conf->shm_size, initialize_shm, &ngx_nchan_module);
