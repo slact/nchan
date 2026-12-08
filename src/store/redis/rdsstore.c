@@ -377,7 +377,8 @@ int redisReplyOk(redisAsyncContext *ac, void *r) {
     if(ac->err) {
       node_log_error(node, "connection to redis failed while waiting for reply - %s", ac->errstr);
     }
-    else {
+    else if(!nchan_worker_exiting() && !ngx_terminate) {
+      //(an exiting worker's connections close with commands still on the way. That's expected.)
       node_log_error(node, "got a NULL redis reply for unknown reason");
     }
     return 0;
@@ -1096,6 +1097,9 @@ static ngx_int_t start_chanhead_spooler(rdstore_channel_head_t *head) {
   }
   
   start_spooler(&head->spooler, &head->id, &head->status, &channel_buffer_complete, &nchan_store_redis, lcf, spooling_strategy, &handlers, head);
+  //Redis pubsub delivers a channel's messages in order. A get_message round trip after each one
+  // would cost Redis a script call per message, for every worker (and every generation of workers) subscribed.
+  head->spooler.live_messages_in_order = 1;
   return NGX_OK;
 }
 

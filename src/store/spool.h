@@ -90,6 +90,7 @@ struct channel_spooler_s {
   spooler_event_ll_t         *spooler_dependent_events;
   spooler_fetching_strategy_t fetching_strategy;
   unsigned                    publish_events:1;
+  unsigned                    live_messages_in_order:1; //published messages arrive one after another, in order
   unsigned                    running:1;
   unsigned                    want_to_stop:1;
   

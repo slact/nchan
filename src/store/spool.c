@@ -219,7 +219,7 @@ static subscriber_pool_t *get_spool(channel_spooler_t *spl, nchan_msg_id_t *id) 
   return spool;
 }
 
-static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_last_id) {
+static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_last_id, uint8_t after_published_msg) {
   subscriber_pool_t      *newspool;
   channel_spooler_t      *spl = spool->spooler;
   
@@ -279,6 +279,12 @@ static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_las
     
     if(newspool->non_internal_sub_count > 0 && spl->handlers->use != NULL) {
       spl->handlers->use(spl, spl->handlers_privdata);
+    }
+    
+    if(after_published_msg && spl->live_messages_in_order && newspool->msg_status == MSG_INVALID) {
+      //the message was just published, and the next one will arrive the same way, after it. Asking the store
+      // for the message after it would only say it's not there yet.
+      newspool->msg_status = MSG_EXPECTED;
     }
     
     if(newspool->sub_count > 0) {
@@ -347,14 +353,14 @@ static ngx_int_t spool_fetch_msg_callback(ngx_int_t code, nchan_msg_t *msg, fetc
       spool->msg = msg;
       spool_respond_general(spool, spool->msg, 0, NULL, 0);
       
-      spool_nextmsg(spool, &msg->id);      
+      spool_nextmsg(spool, &msg->id, 0);      
       break;
     
     case MSG_EXPECTED:
       // ♫ It's gonna be the future soon ♫
       if(spool->id.time == NCHAN_NTH_MSGID_TIME) {
         //wait for message in the NEWEST_ID spool
-        spool_nextmsg(spool, &latest_msg_id); 
+        spool_nextmsg(spool, &latest_msg_id, 0); 
       }
       else {
         spool->msg_status = findmsg_status;
@@ -958,13 +964,13 @@ static ngx_int_t spooler_respond_message(channel_spooler_t *self, nchan_msg_t *m
       if(msg->id.tagcount > NCHAN_FIXED_MULTITAG_MAX) {
         assert(spool->id.tag.allocd != msg->id.tag.allocd);
       }
-      spool_nextmsg(spool, &msg->id);
+      spool_nextmsg(spool, &msg->id, 1);
     }
   }
   spool = get_spool(self, &latest_msg_id);
   if(spool->sub_count > 0 && *self->channel_buffer_complete) {
     spool_respond_general(spool, msg, 0, NULL, 0);
-    spool_nextmsg(spool, &msg->id);
+    spool_nextmsg(spool, &msg->id, 1);
   }
 
   nchan_copy_msg_id(&self->prev_msg_id, &msg->id, NULL);
