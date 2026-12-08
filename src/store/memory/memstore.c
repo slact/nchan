@@ -676,8 +676,9 @@ static ngx_int_t chanhead_push_message(memstore_channel_head_t *ch, store_messag
  */
 #define MEMSTORE_LINGER_CHECK_INTERVAL 1000
 //how long these workers keep messages they've already passed on. No new subscribers can reach them,
-// so they only need messages their current subscribers might still be catching up to.
-#define MEMSTORE_LINGER_MSG_KEEP_SEC 10
+// so they only need messages their current subscribers might still be catching up to. Every generation of
+// these workers keeps its own copies in the same shared memory, so this must stay short.
+#define MEMSTORE_LINGER_MSG_KEEP_SEC 3
 
 #define MEMSTORE_LINGER_HEAP_TRIM_INTERVAL_SEC 5
 
@@ -2120,8 +2121,9 @@ static ngx_int_t chanhead_messages_gc_custom(memstore_channel_head_t *ch, ngx_in
   }
   
   if(memstore_worker_lingering()) {
-    //keep the newest message, and any recent ones
-    while(cur != NULL && cur != ch->msg_last && now - cur->msg->id.time > MEMSTORE_LINGER_MSG_KEEP_SEC) {
+    //keep only recent messages. (Once the buffer is empty, the next message gets an empty prev_id,
+    // and goes to every subscriber waiting for anything older.)
+    while(cur != NULL && now - cur->msg->id.time > MEMSTORE_LINGER_MSG_KEEP_SEC) {
       tried_count++;
       next = cur->next;
       chanhead_delete_message(ch, cur);
