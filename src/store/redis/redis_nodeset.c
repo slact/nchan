@@ -3515,6 +3515,31 @@ ngx_int_t nodeset_destroy_all(void) {
   return NGX_OK;
 }
 
+//identifies the Redis servers and namespace a nodeset's channels live in, so different configurations can be compared
+uint32_t nodeset_fingerprint(redis_nodeset_t *ns) {
+  uint32_t      crc;
+  ngx_str_t   **url;
+  ngx_crc32_init(crc);
+  if(ns->settings.namespace) {
+    ngx_crc32_update(&crc, ns->settings.namespace->data, ns->settings.namespace->len);
+  }
+  for(url = nchan_list_first(&ns->urls); url != NULL; url = nchan_list_next(url)) {
+    ngx_crc32_update(&crc, (u_char *)" ", 1);
+    ngx_crc32_update(&crc, (*url)->data, (*url)->len);
+  }
+  ngx_crc32_final(crc);
+  return crc;
+}
+
+ngx_int_t nodeset_fingerprints(uint32_t *fingerprints, ngx_int_t max) {
+  int                      i;
+  ngx_int_t                n = 0;
+  for(i=0; i<redis_nodeset_count && n < max; i++) {
+    fingerprints[n++] = nodeset_fingerprint(&redis_nodeset[i]);
+  }
+  return n;
+}
+
 ngx_int_t nodeset_each(void (*cb)(redis_nodeset_t *, void *), void *privdata) {
   int                      i;
   redis_nodeset_t         *ns;

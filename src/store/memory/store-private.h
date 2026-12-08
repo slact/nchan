@@ -116,6 +116,7 @@ struct nchan_reloading_channel_s {
 
 #define NCHAN_INVALID_SLOT           -1
 #define NCHAN_LINGER_UNREPORTED      -1
+#define MEMSTORE_MAX_REDIS_FINGERPRINTS 128
 
 typedef struct {
   //each worker generation gets a contiguous range of procslots. These are indexed by the start of that range.
@@ -134,6 +135,9 @@ typedef struct {
   ngx_atomic_int_t                   procslot[NGX_MAX_PROCESSES];
   memstore_procslot_range_t          procslot_range[NGX_MAX_PROCESSES];
   memstore_procslot_linger_t         procslot_linger[NGX_MAX_PROCESSES];
+  //the Redis servers and namespaces the latest configuration uses (see nodeset_fingerprint)
+  ngx_atomic_int_t                   redis_fingerprint_count;
+  uint32_t                           redis_fingerprints[MEMSTORE_MAX_REDIS_FINGERPRINTS];
   ngx_atomic_int_t                   max_workers;
   ngx_atomic_int_t                   old_max_workers;
   ngx_atomic_int_t                   total_active_workers;

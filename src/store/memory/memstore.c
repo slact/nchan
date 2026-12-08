@@ -18,6 +18,7 @@
 #include <util/nchan_debug.h>
 
 #include <store/redis/store.h>
+#include <store/redis/redis_nodeset.h>
 #include <store/store_common.h>
 #include <subscribers/memstore_redis.h>
 #include <subscribers/getmsg_proxy.h>
@@ -685,13 +686,35 @@ static ngx_event_t      linger_timer;
 static unsigned         linger_started = 0;
 static ngx_int_t        linger_heap_trim_subscribers = NGX_MAX_INT_T_VALUE;
 static time_t           linger_heap_trim_time = 0;
+static ngx_atomic_uint_t linger_checked_generation = 0;
 
 static int memstore_worker_lingering(void) {
   return linger_started && nchan_worker_linger;
 }
 
-static int memstore_chanhead_reachable_after_reload(memstore_channel_head_t *ch) {
-  return ch->cf && ch->cf->redis.enabled && ch->cf->redis.storage_mode >= REDIS_MODE_DISTRIBUTED;
+typedef struct {
+  ngx_int_t     n;
+  uint32_t      fingerprints[MEMSTORE_MAX_REDIS_FINGERPRINTS];
+} memstore_redis_fingerprints_t;
+
+static int memstore_chanhead_reachable_after_reload(memstore_channel_head_t *ch, memstore_redis_fingerprints_t *current) {
+  redis_nodeset_t   *ns;
+  uint32_t           fp;
+  ngx_int_t          i;
+  if(!ch->cf || !ch->cf->redis.enabled || ch->cf->redis.storage_mode < REDIS_MODE_DISTRIBUTED) {
+    return 0;
+  }
+  //it must also be in a Redis the latest configuration still publishes to
+  if((ns = nodeset_find(&ch->cf->redis)) == NULL) {
+    return 0;
+  }
+  fp = nodeset_fingerprint(ns);
+  for(i = 0; i < current->n; i++) {
+    if(current->fingerprints[i] == fp) {
+      return 1;
+    }
+  }
+  return 0;
 }
 
 static ngx_int_t memstore_local_subscriber_count(void) {
@@ -704,15 +727,22 @@ static ngx_int_t memstore_local_subscriber_count(void) {
 }
 
 static void memstore_linger_disconnect_unreachable_subscribers(void) {
-  memstore_channel_head_t   *cur, *tmp;
-  ngx_int_t                  local_subs, kept = 0, disconnected = 0;
+  memstore_channel_head_t        *cur, *tmp;
+  ngx_int_t                       local_subs, kept = 0, disconnected = 0;
+  memstore_redis_fingerprints_t   current;
+  
+  shmtx_lock(shm);
+  linger_checked_generation = shdata->generation;
+  current.n = shdata->redis_fingerprint_count;
+  ngx_memcpy(current.fingerprints, shdata->redis_fingerprints, sizeof(current.fingerprints[0]) * current.n);
+  shmtx_unlock(shm);
   
   HASH_ITER(hh, mpt->hash, cur, tmp) {
     local_subs = cur->sub_count - cur->internal_sub_count;
     if(local_subs <= 0) {
       continue;
     }
-    if(memstore_chanhead_reachable_after_reload(cur)) {
+    if(memstore_chanhead_reachable_after_reload(cur, &current)) {
       kept += local_subs;
     }
     else {
@@ -722,7 +752,7 @@ static void memstore_linger_disconnect_unreachable_subscribers(void) {
   }
   
   if(disconnected > 0) {
-    nchan_log_notice("disconnected %i subscriber%s to channels that don't use Redis in distributed or nostore mode", disconnected, disconnected == 1 ? "" : "s");
+    nchan_log_notice("disconnected %i subscriber%s to channels that new messages can't reach anymore (not using Redis in distributed or nostore mode, or not a Redis server and namespace the latest configuration uses)", disconnected, disconnected == 1 ? "" : "s");
   }
   nchan_log_notice("keeping %i subscriber%s connected after reload", kept, kept == 1 ? "" : "s");
 }
@@ -779,6 +809,10 @@ static void memstore_linger_timer_handler(ngx_event_t *ev) {
       nchan_worker_linger = 0;
       return;
     }
+    memstore_linger_disconnect_unreachable_subscribers();
+  }
+  else if(shdata->generation != linger_checked_generation) {
+    //there's been another reload since. It may have moved to different Redis servers.
     memstore_linger_disconnect_unreachable_subscribers();
   }
   
@@ -1801,6 +1835,7 @@ static ngx_int_t nchan_store_init_module(ngx_cycle_t *cycle) {
 
 #endif
   memstore_worker_generation = shdata->generation;
+  shdata->redis_fingerprint_count = nodeset_fingerprints(shdata->redis_fingerprints, MEMSTORE_MAX_REDIS_FINGERPRINTS);
   shmtx_unlock(shm);
   DBG("memstore init_module pid %i. ipc: %p, procslot_offset: %i", ngx_pid, ipc, memstore_procslot_offset);
 
