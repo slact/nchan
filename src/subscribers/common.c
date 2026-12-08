@@ -24,14 +24,17 @@ typedef struct {
 static ngx_int_t subscriber_authorize_callback(ngx_int_t rc, ngx_http_request_t *sr, void *data) {
   nchan_subscribe_auth_request_data_t *d = data;
   subscriber_t                        *sub = d->sub;
+  //the subrequest can complete synchronously, before rmreq is assigned by the caller.
+  //so get the requestmachine request data from the subrequest itself.
+  nchan_fakereq_subrequest_data_t     *rmreq = sr->post_subrequest->data;
   
   if(sub->status == DEAD) {
-    nchan_requestmachine_request_cleanup_manual(d->subrequest);
+    nchan_requestmachine_request_cleanup_manual(rmreq);
     sub->fn->release(d->sub, 0);
   }
   else if (rc == NGX_HTTP_CLIENT_CLOSED_REQUEST) {
     //this shouldn't happen, but if it does, no big deal
-    nchan_requestmachine_request_cleanup_manual(d->subrequest);
+    nchan_requestmachine_request_cleanup_manual(rmreq);
     sub->fn->release(d->sub, 1);
     sub->fn->respond_status(sub, NGX_HTTP_INTERNAL_SERVER_ERROR, NULL, NULL); //couldn't reach upstream
   }
@@ -39,7 +42,7 @@ static ngx_int_t subscriber_authorize_callback(ngx_int_t rc, ngx_http_request_t 
     ngx_int_t        code = sr->headers_out.status;
     sub->fn->release(sub, 1);
     if(code >= 200 && code <299) {
-      nchan_requestmachine_request_cleanup_manual(d->subrequest);
+      nchan_requestmachine_request_cleanup_manual(rmreq);
       nchan_subscriber_subscribe(sub, d->ch_id);
     }
     else {
@@ -48,8 +51,9 @@ static ngx_int_t subscriber_authorize_callback(ngx_int_t rc, ngx_http_request_t 
       ngx_str_t                *content_type;
       ngx_int_t                 content_length;
       ngx_chain_t              *request_chain = NULL;
-      content_type = (sr->upstream->headers_in.content_type ? &sr->upstream->headers_in.content_type->value : NULL);
-      content_length = nchan_subrequest_content_length(sr);
+      //sr->upstream is NULL if the auth location didn't use an upstream (like `return 403 "text";`)
+      content_type = (sr->upstream && sr->upstream->headers_in.content_type ? &sr->upstream->headers_in.content_type->value : NULL);
+      content_length = sr->upstream ? nchan_subrequest_content_length(sr) : 0;
       if(content_length > 0) {
 #if nginx_version >= 1013010
         request_chain = sr->out;
@@ -80,17 +84,17 @@ static ngx_int_t subscriber_authorize_callback(ngx_int_t rc, ngx_http_request_t 
         r->headers_out.content_type = *content_type;
       }
       r->headers_out.content_length_n = content_length;
-      nchan_requestmachine_request_cleanup_on_request_finalize(d->subrequest, r);
+      nchan_requestmachine_request_cleanup_on_request_finalize(rmreq, r);
       sub->fn->respond_status(sub, code, NULL, request_chain); //auto-closes subscriber
     }
   }
   else if(rc >= 500 && rc < 600) {
-    nchan_requestmachine_request_cleanup_manual(d->subrequest);
+    nchan_requestmachine_request_cleanup_manual(rmreq);
     sub->fn->release(d->sub, 1);
     sub->fn->respond_status(sub, rc, NULL, NULL); //auto-closes subscriber
   }
   else {
-    nchan_requestmachine_request_cleanup_manual(d->subrequest);
+    nchan_requestmachine_request_cleanup_manual(rmreq);
     sub->fn->release(d->sub, 1);
     d->sub->fn->respond_status(d->sub, NGX_HTTP_INTERNAL_SERVER_ERROR, NULL, NULL); //auto-closes subscriber
   }
@@ -125,12 +129,16 @@ ngx_int_t nchan_subscriber_authorize_subscribe_request(subscriber_t *sub, ngx_st
     
     d->sub = sub;
     d->ch_id = ch_id;
+    d->subrequest = NULL;
+    
+    //reserve before sending the request, as the callback may be called before nchan_subscriber_subrequest() returns
+    sub->fn->reserve(sub);
     d->subrequest = nchan_subscriber_subrequest(sub, &param);
     if(d->subrequest != NULL) {
-      sub->fn->reserve(sub);
       return NGX_OK;
     }
     else {
+      sub->fn->release(sub, 1);
       ngx_destroy_pool(param.pool);
       return NGX_ERROR;
     }
