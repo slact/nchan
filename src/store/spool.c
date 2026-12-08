@@ -937,7 +937,10 @@ static ngx_int_t spooler_respond_message(channel_spooler_t *self, nchan_msg_t *m
   //ngx_int_t                  responded_subs = 0;
   
   
-  if(self->fetching_strategy != NCHAN_SPOOL_PASSTHROUGH) {
+  //While the channel's buffer is still being loaded (from Redis), its spools fetch from it once it's complete.
+  // Handing them loaded messages now could give a subscriber a message whose successor is trimmed from the
+  // buffer before it asks for it.
+  if(self->fetching_strategy != NCHAN_SPOOL_PASSTHROUGH && *self->channel_buffer_complete) {
     srdata.min = msg->prev_id;
     srdata.max = msg->id;
     srdata.multi = msg->id.tagcount;
