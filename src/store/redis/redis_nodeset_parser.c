@@ -79,7 +79,7 @@ int                    i = 0;
   redis_slot_range_t   range;
   u_char              *cur = NULL;
   while((cur = nodeset_parser_scan_cluster_nodes_slots_string(&l->slots, cur, &range)) != NULL) {
-    if(i > l->slot_ranges_count) {
+    if(i >= l->slot_ranges_count) {
       return 0; //parsing more slot ranges than was expected
     }
     ranges[i]=range;
@@ -165,7 +165,7 @@ static char *nodeset_parser_scan_cluster_nodes_line(const char *line, cluster_no
 
 redis_connect_params_t *parse_info_slaves(redis_node_t *node, const char *info, size_t *count) {
   char                   slavebuf[20]="slave0:";
-  int                    i = 0, skipped = 0;
+  int                    i = 0;
   redis_connect_params_t rcp;
   ngx_str_t              line;
   while(nchan_get_rest_of_line_in_cstr(info, slavebuf, &line)) {
@@ -197,13 +197,14 @@ redis_connect_params_t *parse_info_slaves(redis_node_t *node, const char *info, 
     
     
   }
-  *count = i - skipped;
+  *count = i < MAX_NODE_SLAVES_PARSED ? i : MAX_NODE_SLAVES_PARSED; //only the first MAX_NODE_SLAVES_PARSED were stored
   return parsed_connect_params;
 }
 
 redis_connect_params_t *parse_info_master(redis_node_t *node, const char *info) {
   redis_connect_params_t    rcp;
   ngx_str_t                 port;
+  ngx_memzero(&rcp, sizeof(rcp));
   if(!nchan_get_rest_of_line_in_cstr(info, "master_host:", &rcp.hostname)) {
     node_log_error(node, "failed to find master_host while discovering master");
     return 0;
@@ -220,6 +221,9 @@ redis_connect_params_t *parse_info_master(redis_node_t *node, const char *info) 
   }
   rcp.db = node->connect_params.db;
   rcp.password = node->connect_params.password;
+  
+  rcp.username.len = 0;
+  rcp.username.data = NULL;
 
   rcp.peername.data = NULL;
   rcp.peername.len = 0;
@@ -234,8 +238,8 @@ cluster_nodes_line_t *parse_cluster_nodes(redis_node_t *node, const char *cluste
   size_t                n = 0, discarded = 0;
   cluster_nodes_line_t  l;
   while((line = nodeset_parser_scan_cluster_nodes_line(line, &l)) != NULL) {
-    if(n > MAX_CLUSTER_NODE_PARSED_LINES) {
-      node_log_error(node, "too many cluster nodes, discarding line %d", n + discarded);
+    if(n >= MAX_CLUSTER_NODE_PARSED_LINES) {
+      node_log_error(node, "too many cluster nodes, discarding line %uz", n + discarded + 1);
       discarded++;
     }
     else {
