@@ -2411,6 +2411,12 @@ static ngx_int_t redis_publish_message_send(redis_nodeset_t *nodeset, void *pd) 
     ERR("munmap was a problem");
     return NGX_ERROR;
   }
+  if(!ngx_buf_in_memory(buf) && !d->shared_msg) {
+    //a publisher's request body is kept in a persistent file for stores that keep their messages in files
+    // (see nchan_http_publisher_handler). Redis has its own copy now, and nothing else would delete it.
+    // (Publishing the same body to more channels still reads it through the open fd.)
+    ngx_delete_file(buf->file->name.data);
+  }
   return NGX_OK;
 }
 
