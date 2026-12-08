@@ -666,6 +666,7 @@ static void memstore_reap_chanhead(memstore_channel_head_t *ch) {
 
 static store_message_t *create_shared_message(nchan_msg_t *m, ngx_int_t msg_already_in_shm);
 static ngx_int_t chanhead_push_message(memstore_channel_head_t *ch, store_message_t *msg);
+static ngx_int_t chanhead_messages_gc_custom(memstore_channel_head_t *ch, ngx_int_t max_messages, uint8_t linger_trim_newest);
 
 /* nchan_keep_subscribers_on_reload:
  * after a reload, the previous generation of workers keeps running for as long as any of them have subscribers.
@@ -763,7 +764,7 @@ static void memstore_linger_trim_messages(void) {
   //the new workers keep their own message buffers in the same shared memory
   HASH_ITER(hh, mpt->hash, cur, tmp) {
     if(cur->owner == cur->slot && cur->shared) {
-      memstore_chanhead_messages_gc(cur);
+      chanhead_messages_gc_custom(cur, cur->max_messages, 1);
     }
   }
 }
@@ -2097,7 +2098,7 @@ static ngx_int_t chanhead_delete_message(memstore_channel_head_t *ch, store_mess
   return NGX_OK;
 }
 
-static ngx_int_t chanhead_messages_gc_custom(memstore_channel_head_t *ch, ngx_int_t max_messages) {
+static ngx_int_t chanhead_messages_gc_custom(memstore_channel_head_t *ch, ngx_int_t max_messages, uint8_t linger_trim_newest) {
   if(ch->owner != memstore_slot()) {
     assert(ch->msg_first == NULL);
     assert(ch->msg_last == NULL);
@@ -2138,7 +2139,9 @@ static ngx_int_t chanhead_messages_gc_custom(memstore_channel_head_t *ch, ngx_in
   if(memstore_worker_lingering()) {
     //keep only recent messages. (Once the buffer is empty, the next message gets an empty prev_id,
     // and goes to every subscriber waiting for anything older.)
-    while(cur != NULL && now - cur->msg->id.time > MEMSTORE_LINGER_MSG_KEEP_SEC) {
+    //The newest message may be the one being published right now, however late it got here, so it's only
+    // trimmed by the periodic pass, never in the middle of publishing it.
+    while(cur != NULL && (cur != ch->msg_last || linger_trim_newest) && now - cur->msg->id.time > MEMSTORE_LINGER_MSG_KEEP_SEC) {
       tried_count++;
       next = cur->next;
       chanhead_delete_message(ch, cur);
@@ -2152,11 +2155,11 @@ static ngx_int_t chanhead_messages_gc_custom(memstore_channel_head_t *ch, ngx_in
 
 ngx_int_t memstore_chanhead_messages_gc(memstore_channel_head_t *ch) {
   //DBG("messages gc for ch %p %V", ch, &ch->id);
-  return chanhead_messages_gc_custom(ch, ch->max_messages);
+  return chanhead_messages_gc_custom(ch, ch->max_messages, 0);
 }
 
 static ngx_int_t chanhead_messages_delete(memstore_channel_head_t *ch) {
-  chanhead_messages_gc_custom(ch, 0);
+  chanhead_messages_gc_custom(ch, 0, 0);
   return NGX_OK;
 }
 
