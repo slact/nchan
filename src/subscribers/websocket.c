@@ -578,11 +578,13 @@ static ngx_int_t websocket_publish_upstream_handler(ngx_int_t rc, ngx_http_reque
   ws_publish_data_t       *d = pd;
   full_subscriber_t       *fsub = d->fsub;
   
-  assert(d->subrequest);
+  //the subrequest can complete synchronously, before rmreq is assigned by the caller.
+  nchan_fakereq_subrequest_data_t *rmreq = sr->post_subrequest->data;
+  d->subrequest = rmreq; //used by websocket_publish_callback()
   
   if(websocket_release(&fsub->sub, 0) == NGX_ABORT || rc == NGX_ABORT) {
     //websocket client disappered, or subrequest got canceled some other way
-    nchan_requestmachine_request_cleanup_manual(d->subrequest);
+    nchan_requestmachine_request_cleanup_manual(rmreq);
     return NGX_OK;
   }
   
@@ -641,17 +643,17 @@ static ngx_int_t websocket_publish_upstream_handler(ngx_int_t rc, ngx_http_reque
         
       case NGX_HTTP_NO_CONTENT:
         //cancel publishing
-        nchan_requestmachine_request_cleanup_manual(d->subrequest);
+        nchan_requestmachine_request_cleanup_manual(rmreq);
         break;
       
       default:
-        nchan_requestmachine_request_cleanup_manual(d->subrequest);
+        nchan_requestmachine_request_cleanup_manual(rmreq);
         websocket_respond_status(&fsub->sub, NGX_HTTP_FORBIDDEN, NULL, NULL);
         break;
     }
   }
   else {
-    nchan_requestmachine_request_cleanup_manual(d->subrequest);
+    nchan_requestmachine_request_cleanup_manual(rmreq);
     websocket_respond_status(&fsub->sub, NGX_HTTP_INTERNAL_SERVER_ERROR, NULL, NULL);
   }
   
@@ -691,6 +693,7 @@ static ngx_int_t websocket_publish(full_subscriber_t *fsub, ngx_buf_t *buf, int 
     param.pd = d;
     param.manual_cleanup = 1;
     
+    d->subrequest = NULL;
     websocket_reserve(&d->fsub->sub);
     
     d->subrequest = nchan_subscriber_subrequest(&fsub->sub, &param);
