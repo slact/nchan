@@ -680,18 +680,22 @@ static ngx_int_t chanhead_messages_gc_custom(memstore_channel_head_t *ch, ngx_in
 // so they only need messages their current subscribers might still be catching up to. Every generation of
 // these workers keeps its own copies in the same shared memory, so this must stay short.
 #define MEMSTORE_LINGER_MSG_KEEP_SEC 3
+//...but not right away: subscribers that connected just as the reload began may still be reading the buffer.
+// (Not much longer than that either: by then the new workers have loaded buffers of their own.)
+#define MEMSTORE_LINGER_MSG_TRIM_DELAY_SEC 3
 
 #define MEMSTORE_LINGER_HEAP_TRIM_INTERVAL_SEC 5
 
 static ngx_flag_t       keep_subscribers_on_reload = 0;
 static ngx_event_t      linger_timer;
 static unsigned         linger_started = 0;
+static time_t           linger_start_time = 0;
 static ngx_int_t        linger_heap_trim_subscribers = NGX_MAX_INT_T_VALUE;
 static time_t           linger_heap_trim_time = 0;
 static ngx_atomic_uint_t linger_checked_generation = 0;
 
-static int memstore_worker_lingering(void) {
-  return linger_started && nchan_worker_linger;
+static int memstore_linger_trimming_messages(void) {
+  return linger_started && nchan_worker_linger && ngx_time() - linger_start_time >= MEMSTORE_LINGER_MSG_TRIM_DELAY_SEC;
 }
 
 typedef struct {
@@ -812,6 +816,7 @@ static void memstore_linger_timer_handler(ngx_event_t *ev) {
   
   if(!linger_started) {
     linger_started = 1;
+    linger_start_time = ngx_time();
     if((uint16_t )shdata->generation == memstore_worker_generation) {
       //it's a shutdown, not a reload. There are no new workers for subscribers to reconnect to.
       nchan_worker_linger = 0;
@@ -2136,7 +2141,7 @@ static ngx_int_t chanhead_messages_gc_custom(memstore_channel_head_t *ch, ngx_in
     cur = next;
   }
   
-  if(memstore_worker_lingering()) {
+  if(memstore_linger_trimming_messages()) {
     //keep only recent messages. (Once the buffer is empty, the next message gets an empty prev_id,
     // and goes to every subscriber waiting for anything older.)
     //The newest message may be the one being published right now, however late it got here, so it's only
