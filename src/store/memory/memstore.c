@@ -2108,6 +2108,10 @@ static ngx_int_t chanhead_messages_delete(memstore_channel_head_t *ch) {
   return NGX_OK;
 }
 
+ngx_int_t memstore_chanhead_messages_delete(memstore_channel_head_t *ch) {
+  return chanhead_messages_delete(ch);
+}
+
 store_message_t *chanhead_find_next_message(memstore_channel_head_t *ch, nchan_msg_id_t *msgid, nchan_msg_status_t *status) {
   store_message_t      *cur, *first;
   

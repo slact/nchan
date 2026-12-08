@@ -703,6 +703,64 @@ static void nchan_subscriber_info_publish_info_request_after_subscribing(subscri
 }
 
 
+typedef struct {
+  ngx_http_request_t     *r;
+  ngx_pool_cleanup_t     *cln;
+} nchan_redis_wait_t;
+
+//the request being handled again after waiting for Redis. It doesn't get to wait twice.
+static ngx_http_request_t *nchan_redis_wait_resumed_request = NULL;
+
+static void nchan_redis_wait_request_cleanup(void *pd) {
+  //the request went away while waiting
+  ((nchan_redis_wait_t *)pd)->r = NULL;
+}
+
+static ngx_int_t nchan_redis_wait_callback(ngx_int_t status, void *_, void *pd) {
+  nchan_redis_wait_t     *w = pd;
+  ngx_http_request_t     *r = w->r;
+  ngx_connection_t       *c;
+  ngx_int_t               rc;
+  
+  if(r) {
+    w->cln->handler = NULL;
+    c = r->connection;
+    nchan_redis_wait_resumed_request = r;
+    rc = nchan_pubsub_handler(r);
+    nchan_redis_wait_resumed_request = NULL;
+    ngx_http_finalize_request(r, rc);
+    ngx_http_run_posted_requests(c);
+  }
+  ngx_free(w);
+  return NGX_OK;
+}
+
+static ngx_int_t nchan_wait_for_redis(ngx_http_request_t *r, nchan_loc_conf_t *cf) {
+  nchan_redis_wait_t     *w;
+  ngx_pool_cleanup_t     *cln;
+  
+  if((w = ngx_alloc(sizeof(*w), r->connection->log)) == NULL) {
+    return NGX_ERROR;
+  }
+  if((cln = ngx_pool_cleanup_add(r->pool, 0)) == NULL) {
+    ngx_free(w);
+    return NGX_ERROR;
+  }
+  w->r = r;
+  w->cln = cln;
+  cln->handler = nchan_redis_wait_request_cleanup;
+  cln->data = w;
+  
+  r->main->count++;
+  if(redis_store_callback_on_connected(cf, 0, nchan_redis_wait_callback, w) != NGX_OK) {
+    r->main->count--;
+    cln->handler = NULL;
+    ngx_free(w);
+    return NGX_ERROR;
+  }
+  return NGX_OK;
+}
+
 ngx_int_t nchan_pubsub_handler(ngx_http_request_t *r) {
   nchan_loc_conf_t       *cf = ngx_http_get_module_loc_conf(r, ngx_nchan_module);
   ngx_str_t              *channel_id;
@@ -749,6 +807,11 @@ ngx_int_t nchan_pubsub_handler(ngx_http_request_t *r) {
   
   if(cf->redis.enabled && !nchan_store_redis_ready(cf)) {
     //using redis, and it's not ready yet
+    if(r != nchan_redis_wait_resumed_request && nchan_wait_for_redis(r, cf) == NGX_OK) {
+      //this worker probably just started, and hasn't finished connecting to Redis. Wait for it, up to
+      // nchan_redis_retry_commands_max_wait, instead of failing right away.
+      return NGX_DONE;
+    }
     if(r->method == NGX_HTTP_POST || r->method == NGX_HTTP_PUT) {
       //discard request body before responding
       nchan_http_publisher_handler(r, nchan_publisher_unavailable_body_handler);

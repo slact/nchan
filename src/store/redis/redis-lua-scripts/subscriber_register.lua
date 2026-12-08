@@ -6,7 +6,7 @@
 --  'channel_buffer_length' is returned only if want_channel_settings is 1
 
 local ns, id, sub_id, active_ttl, ttl_safety_margin, time = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6])
-local want_channel_settings = tonumber(ARGV[6]) == 1
+local want_channel_settings = tonumber(ARGV[7]) == 1
 
 --local dbg = function(...) redis.call('echo', table.concat({...})); end
 

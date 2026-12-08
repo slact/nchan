@@ -3003,9 +3003,11 @@ static void nodeset_onready_expire_event(ngx_event_t *ev) {
 }
 
 ngx_int_t nodeset_callback_on_ready(redis_nodeset_t *ns, ngx_int_t (*cb)(redis_nodeset_t *, void *), void *pd) {
+  return nodeset_callback_on_ready_max_wait(ns, ns->settings.retry_commands_max_wait, cb, pd);
+}
+
+ngx_int_t nodeset_callback_on_ready_max_wait(redis_nodeset_t *ns, ngx_msec_t max_wait, ngx_int_t (*cb)(redis_nodeset_t *, void *), void *pd) {
   nodeset_onready_callback_t *ncb;
-  
-  ngx_msec_t max_wait = ns->settings.retry_commands_max_wait;
   
   if(ns->status == REDIS_NODESET_READY) {
     cb(ns, pd);

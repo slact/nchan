@@ -1867,6 +1867,21 @@ typedef struct {
 
 static void redis_get_message_callback(redisAsyncContext *c, void *r, void *privdata);
 
+//get_message replies carry up to this many messages, one after another. Loading a channel's message
+// buffer (or any subscriber catching up) then takes a round trip per batch, not per message, so it can keep
+// up with a busy channel while Redis is slow -- otherwise the buffer can move on before it's loaded.
+// It's under NCHAN_SPOOL_FETCHMSG_MAX_TIMES, so the spooler can take a whole batch in one go.
+#define REDIS_GET_MESSAGE_BATCH_SIZE 16
+
+//the reply being handled, while its first message is passed on. Requests for the messages after it are answered
+// from the rest of the reply, if they're for the same channel.
+typedef struct {
+  redisReply   *reply;
+  ngx_str_t    *channel_id;
+  uint16_t      next_offset;
+} redis_get_message_batch_t;
+static redis_get_message_batch_t get_message_batch = {NULL, NULL, 0};
+
 static ngx_int_t nchan_store_async_get_message_send(redis_nodeset_t *ns, void *pd) {
   redis_get_message_data_t           *d = pd;
   //input:  keys: [], values: [namespace, channel_id, msg_time, msg_tag, no_msgid_order, create_channel_ttl]
@@ -1874,9 +1889,10 @@ static ngx_int_t nchan_store_async_get_message_send(redis_nodeset_t *ns, void *p
   if(nodeset_ready(ns)) {
     redis_node_t *node = nodeset_node_find_by_channel_id(ns, d->channel_id);
     node_command_time_start(node, NCHAN_REDIS_CMD_CHANNEL_GET_MESSAGE);
-    nchan_redis_script(get_message, node, &redis_get_message_callback, d, d->channel_id, "%i %i FILO 0", 
+    nchan_redis_script(get_message, node, &redis_get_message_callback, d, d->channel_id, "%i %i FILO 0 %i", 
                        d->msg_id.time, 
-                       d->msg_id.tag
+                       d->msg_id.tag,
+                       REDIS_GET_MESSAGE_BATCH_SIZE
                       );
   }
   else {
@@ -1923,7 +1939,12 @@ static void redis_get_message_callback(redisAsyncContext *ac, void *r, void *pri
     switch(reply->element[0]->integer) {
       case 200: //ok
         if(msg_from_redis_get_message_reply(&msg, &cmsg, &content_type, &eventsource_event, reply, 1) == NGX_OK) {
+          redis_get_message_batch_t prev_batch = get_message_batch;
+          get_message_batch.reply = reply;
+          get_message_batch.channel_id = d->channel_id;
+          get_message_batch.next_offset = 11; //after the first message and the subscriber count
           d->callback(MSG_FOUND, &msg, d->privdata);
+          get_message_batch = prev_batch;
         }
         break;
       case 403: //channel not found
@@ -1945,6 +1966,34 @@ static void redis_get_message_callback(redisAsyncContext *ac, void *r, void *pri
   ngx_free(d);
 }
 
+static int get_message_from_batch(ngx_str_t *channel_id, nchan_msg_id_t *msg_id, callback_pt callback, void *privdata) {
+  redisReply                *reply = get_message_batch.reply;
+  uint16_t                   offset = get_message_batch.next_offset;
+  ngx_int_t                  prev_time, prev_tag;
+  nchan_msg_t                msg;
+  nchan_compressed_msg_t     cmsg;
+  ngx_str_t                  content_type;
+  ngx_str_t                  eventsource_event;
+  
+  if(reply == NULL || (size_t )offset + 8 >= reply->elements
+   || channel_id->len != get_message_batch.channel_id->len
+   || ngx_memcmp(channel_id->data, get_message_batch.channel_id->data, channel_id->len) != 0) {
+    return 0;
+  }
+  //is the next message in the batch the one after msg_id?
+  if(redisReply_to_ngx_int(reply->element[offset+3], &prev_time) != NGX_OK
+   || redisReply_to_ngx_int(reply->element[offset+4], &prev_tag) != NGX_OK
+   || prev_time != msg_id->time || prev_tag != msg_id->tag.fixed[0]) {
+    return 0;
+  }
+  if(msg_from_redis_get_message_reply(&msg, &cmsg, &content_type, &eventsource_event, reply, offset) != NGX_OK) {
+    return 0;
+  }
+  get_message_batch.next_offset = offset + 9;
+  callback(MSG_FOUND, &msg, privdata);
+  return 1;
+}
+
 static ngx_int_t nchan_store_async_get_message(ngx_str_t *channel_id, nchan_msg_id_t *msg_id, nchan_loc_conf_t *cf, callback_pt callback, void *privdata) {
   redis_get_message_data_t      *d;
   redis_nodeset_t               *ns = nodeset_find(&cf->redis);
@@ -1954,6 +2003,10 @@ static ngx_int_t nchan_store_async_get_message(ngx_str_t *channel_id, nchan_msg_
   }
   
   assert(msg_id->tagcount == 1);
+  
+  if(get_message_from_batch(channel_id, msg_id, callback, privdata)) {
+    return NGX_OK;
+  }
   
   CREATE_CALLBACK_DATA(d, ns, cf, "get_message", channel_id, callback, privdata);
   d->msg_id.time = msg_id->time;
@@ -2598,6 +2651,43 @@ ngx_int_t nchan_store_redis_fakesub_add(ngx_str_t *channel_id, nchan_loc_conf_t 
       redis_node_t *node = nodeset_node_find_by_channel_id(nodeset, channel_id);
       redis_sync_command(node, "EVALSHA %s 0 %b %i", redis_lua_scripts.add_fakesub.hash, STR(channel_id), count);
     }
+  }
+  return NGX_OK;
+}
+
+typedef struct {
+  callback_pt   cb;
+  void         *pd;
+} redis_connected_callback_data_t;
+
+static ngx_int_t redis_store_callback_on_connected_handler(redis_nodeset_t *ns, void *pd) {
+  redis_connected_callback_data_t *d = pd;
+  d->cb(nodeset_ready(ns) ? NGX_OK : NGX_ERROR, NULL, d->pd);
+  ngx_free(d);
+  return NGX_OK;
+}
+
+//call cb once this location's Redis is ready, or once max_wait has passed (with NGX_ERROR).
+//A max_wait of 0 uses the upstream's nchan_redis_retry_commands_max_wait.
+ngx_int_t redis_store_callback_on_connected(nchan_loc_conf_t *cf, ngx_msec_t max_wait, callback_pt cb, void *privdata) {
+  redis_nodeset_t                  *ns = nodeset_find(&cf->redis);
+  redis_connected_callback_data_t  *d;
+  
+  if(ns == NULL) {
+    return NGX_ERROR;
+  }
+  if(nodeset_ready(ns)) {
+    cb(NGX_OK, NULL, privdata);
+    return NGX_OK;
+  }
+  if((d = ngx_alloc(sizeof(*d), ngx_cycle->log)) == NULL) {
+    return NGX_ERROR;
+  }
+  d->cb = cb;
+  d->pd = privdata;
+  if(nodeset_callback_on_ready_max_wait(ns, max_wait ? max_wait : ns->settings.retry_commands_max_wait, redis_store_callback_on_connected_handler, d) != NGX_OK) {
+    ngx_free(d);
+    return NGX_ERROR;
   }
   return NGX_OK;
 }
