@@ -135,6 +135,7 @@ typedef struct {
   ngx_atomic_int_t                   procslot[NGX_MAX_PROCESSES];
   memstore_procslot_range_t          procslot_range[NGX_MAX_PROCESSES];
   memstore_procslot_linger_t         procslot_linger[NGX_MAX_PROCESSES];
+  ngx_atomic_int_t                   newest_procslot_range; //where the latest worker generation's procslots start
   //the Redis servers and namespaces the latest configuration uses (see nodeset_fingerprint)
   ngx_atomic_int_t                   redis_fingerprint_count;
   uint32_t                           redis_fingerprints[MEMSTORE_MAX_REDIS_FINGERPRINTS];

@@ -795,6 +795,12 @@ static int memstore_generation_done_lingering(void) {
   return 1;
 }
 
+static int memstore_nginx_shutting_down(void) {
+  //the latest worker generation has exited, and no reload replaced it
+  ngx_int_t    newest = shdata->newest_procslot_range;
+  return newest != memstore_procslot_offset && shdata->procslot_range[newest].workers_alive == 0;
+}
+
 static void memstore_linger_timer_handler(ngx_event_t *ev) {
   ngx_int_t     subscribers;
   
@@ -815,6 +821,14 @@ static void memstore_linger_timer_handler(ngx_event_t *ev) {
   else if(shdata->generation != linger_checked_generation) {
     //there's been another reload since. It may have moved to different Redis servers.
     memstore_linger_disconnect_unreachable_subscribers();
+  }
+  
+  if(memstore_nginx_shutting_down()) {
+    //nginx -s quit: there are no newer workers left for these subscribers to go to
+    subscribers = memstore_local_subscriber_count();
+    nchan_log_notice("nginx is shutting down. Disconnecting %i subscriber%s kept from before a reload.", subscribers, subscribers == 1 ? "" : "s");
+    nchan_worker_linger = 0;
+    return;
   }
   
   memstore_linger_trim_messages();
@@ -1829,6 +1843,7 @@ static ngx_int_t nchan_store_init_module(ngx_cycle_t *cycle) {
   
   shdata->procslot_range[memstore_procslot_offset].workers_alive = memstore_generation_workers;
   shdata->procslot_range[memstore_procslot_offset].linger_done = 0;
+  shdata->newest_procslot_range = memstore_procslot_offset;
   for(i = memstore_procslot_offset; i < memstore_procslot_offset + memstore_generation_workers; i++) {
     shdata->procslot_linger[i].pid = 0;
     shdata->procslot_linger[i].subscribers = NCHAN_LINGER_UNREPORTED;
