@@ -219,7 +219,7 @@ static subscriber_pool_t *get_spool(channel_spooler_t *spl, nchan_msg_id_t *id) 
   return spool;
 }
 
-static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_last_id, uint8_t after_published_msg) {
+static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_last_id, uint8_t wait_for_published) {
   subscriber_pool_t      *newspool;
   channel_spooler_t      *spl = spool->spooler;
   
@@ -281,11 +281,7 @@ static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_las
       spl->handlers->use(spl, spl->handlers_privdata);
     }
     
-    if(after_published_msg && spl->live_messages_in_order && newspool->msg_status == MSG_INVALID
-     && !(new_id.time < spl->prev_msg_id.time || (new_id.time == spl->prev_msg_id.time && new_id.tag.fixed[0] < spl->prev_msg_id.tag.fixed[0]))) {
-      //the message was just published, and the next one will arrive the same way, after it. Asking the store
-      // for the message after it would only say it's not there yet. (Unless it arrived late, after a newer
-      // one had already gone by.)
+    if(wait_for_published && newspool->msg_status == MSG_INVALID) {
       newspool->msg_status = MSG_EXPECTED;
     }
     
@@ -936,15 +932,15 @@ static ngx_int_t spooler_respond_status(channel_spooler_t *self, nchan_msg_id_t 
 static ngx_int_t spooler_respond_message(channel_spooler_t *self, nchan_msg_t *msg) {
   spooler_respond_data_t     srdata;
   subscriber_pool_t         *spool;
+  uint8_t                    wait_for_next = 0;
   //ngx_int_t                  responded_subs = 0;
   
   
-  if(self->fetching_strategy != NCHAN_SPOOL_PASSTHROUGH && self->live_messages_in_order && msg->prev_id.time > 0 && msg->id.tagcount == 1) {
-    //Spools here don't ask the store for the message after the one they just got, they wait for it to be
-    // published. But one can arrive late (Redis sends large messages by key, to be fetched), or not at all,
-    // and then spools are left waiting for a message that has already gone by. They fetch it now.
-    nchan_msg_id_t   oldest = NCHAN_OLDEST_MSGID;
-    srdata.min = oldest;
+  if(self->fetching_strategy != NCHAN_SPOOL_PASSTHROUGH && self->wait_for_published) {
+    //wait for the next message, unless this one came late (Redis sends big ones by key, to be fetched)
+    wait_for_next = self->prev_msg_id.tagcount == 0 || nchan_compare_msgids(&msg->id, &self->prev_msg_id) >= 0;
+    //spools still waiting for a message older than this one missed it. fetch it
+    srdata.min = oldest_msg_id;
     srdata.max = msg->prev_id;
     srdata.multi = 1;
     srdata.overflow = NULL;
@@ -959,9 +955,7 @@ static ngx_int_t spooler_respond_message(channel_spooler_t *self, nchan_msg_t *m
     }
   }
   
-  //While the channel's buffer is still being loaded (from Redis), its spools fetch from it once it's complete.
-  // Handing them loaded messages now could give a subscriber a message whose successor is trimmed from the
-  // buffer before it asks for it.
+  //spools fetch from a buffer still being loaded once it's complete. handing them its messages now could skip some
   if(self->fetching_strategy != NCHAN_SPOOL_PASSTHROUGH && *self->channel_buffer_complete) {
     srdata.min = msg->prev_id;
     srdata.max = msg->id;
@@ -989,13 +983,13 @@ static ngx_int_t spooler_respond_message(channel_spooler_t *self, nchan_msg_t *m
       if(msg->id.tagcount > NCHAN_FIXED_MULTITAG_MAX) {
         assert(spool->id.tag.allocd != msg->id.tag.allocd);
       }
-      spool_nextmsg(spool, &msg->id, 1);
+      spool_nextmsg(spool, &msg->id, wait_for_next);
     }
   }
   spool = get_spool(self, &latest_msg_id);
   if(spool->sub_count > 0 && *self->channel_buffer_complete) {
     spool_respond_general(spool, msg, 0, NULL, 0);
-    spool_nextmsg(spool, &msg->id, 1);
+    spool_nextmsg(spool, &msg->id, wait_for_next);
   }
 
   nchan_copy_msg_id(&self->prev_msg_id, &msg->id, NULL);

@@ -51,6 +51,9 @@ struct memstore_channel_head_s {
   ngx_atomic_int_t                sub_count;
   ngx_int_t                       internal_sub_count;
   time_t                          last_subscribed_local;
+  time_t                          catchup_sec; //oldest message times read past this second and the one before
+  time_t                          catchup_min; // (workers kept after a reload don't trim what's being read)
+  time_t                          catchup_prev_min;
 
 #if MEMSTORE_CHANHEAD_RESERVE_DEBUG
   nchan_list_t                    reserved;
@@ -120,7 +123,7 @@ struct nchan_reloading_channel_s {
 #define MEMSTORE_MAX_REDIS_FINGERPRINTS 128
 
 typedef struct {
-  //each worker generation gets a contiguous range of procslots. These are indexed by the start of that range.
+  //each worker generation gets a contiguous range of procslots, indexed by its start
   ngx_atomic_int_t                   workers_alive;
   ngx_atomic_int_t                   linger_done;
 } memstore_procslot_range_t;

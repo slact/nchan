@@ -3481,8 +3481,7 @@ ngx_int_t nodeset_connect_all(void) {
   nchan_stats_worker_incr(redis_unhealthy_upstreams, redis_nodeset_count);
   for(i=0; i<redis_nodeset_count; i++) {
     ns = &redis_nodeset[i];
-    //these timers were set up while the config was parsed, when ngx_cycle was still the previous cycle.
-    // After a reload, that cycle and its log are freed, so they need this cycle's log.
+    //set up while parsing the config, with the previous cycle's log. that's freed after a reload
     ns->status_check_ev.log = ngx_cycle->log;
     ns->cluster.check_ev.log = ngx_cycle->log;
     ns->node_stats.cleanup_timer.log = ngx_cycle->log;
@@ -3534,7 +3533,7 @@ uint32_t nodeset_fingerprint(redis_nodeset_t *ns) {
 ngx_int_t nodeset_fingerprints(uint32_t *fingerprints, ngx_int_t max) {
   int                      i;
   ngx_int_t                n = 0;
-  for(i=0; i<redis_nodeset_count && n < max; i++) {
+  for(i=0; i<redis_nodeset_count && n<max; i++) {
     fingerprints[n++] = nodeset_fingerprint(&redis_nodeset[i]);
   }
   return n;

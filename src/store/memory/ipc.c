@@ -341,8 +341,7 @@ ngx_int_t ipc_register_worker(ipc_t *ipc, ngx_cycle_t *cycle) {
       proc->c=c;
     }
     
-    //these pipes are nchan's equivalent of nginx's own interprocess channel. Flagging them as such keeps
-    // worker_shutdown_timeout from 'closing' them by calling their read handler (which is NULL for write pipes)
+    //like nginx's own channel, so worker_shutdown_timeout doesn't 'close' them with their (NULL) read handler
     c->read->channel = 1;
     c->write->channel = 1;
   }

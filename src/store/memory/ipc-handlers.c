@@ -226,9 +226,7 @@ static void receive_subscribe_reply(ngx_int_t sender, subscribe_data_t *d) {
       head->foreign_owner_ipc_sub = d->subscriber;
     }
     
-    //If this chanhead was subscribed before, nothing published since then was forwarded to it, and its spools
-    // still waiting for the message after their last one would wait forever. Have them ask the owner again
-    // once it's ready.
+    //if this chanhead was subscribed before, its waiting spools missed what was published meanwhile
     spooler_catch_up(&head->spooler);
     memstore_ready_chanhead_unless_stub(head);
   }
@@ -290,9 +288,7 @@ static void receive_unsubscribed(ngx_int_t sender, unsubscribed_data_t *d) {
       chanhead_gc_add(head, "received UNSUBSCRIBED over ipc, sub_count == 0");
     }
     else if(head->ipc_sub_released) {
-      //Subscribers arrived after this chanhead told the owner it didn't need the subscription anymore.
-      // Nothing would be forwarded to them from now on, so subscribe again, starting over like a new chanhead
-      // (the owner counts these subscribers and this reference to its shared data again).
+      //subscribers arrived after we released the owner's subscription. start over, like a new chanhead
       if(head->shared) {
         ngx_atomic_fetch_add(&head->shared->sub_count, -(head->sub_count - head->internal_sub_count));
         ngx_atomic_fetch_add(&head->shared->internal_sub_count, -head->internal_sub_count);
@@ -937,7 +933,7 @@ static void receive_subscriber_keepalive(ngx_int_t sender, sub_keepalive_data_t 
     }
     else if(head->status != READY && head->status != STUBBED) {
       //wrong-status head. kick out its subscribers and drop this subscription.
-      //This isn't the channel owner, so it can't delete the channel (and d->shm_chid is already freed).
+      //not the owner, so it can't delete the channel. d->shm_chid is already freed too
       nchan_memstore_publish_generic(head, NULL, NGX_HTTP_SERVICE_UNAVAILABLE, NULL);
       if(head->foreign_owner_ipc_sub == d->ipc_sub) {
         //the owner dequeues it and tells us we're unsubscribed, and this chanhead gets gc'd as usual

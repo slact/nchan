@@ -378,7 +378,7 @@ int redisReplyOk(redisAsyncContext *ac, void *r) {
       node_log_error(node, "connection to redis failed while waiting for reply - %s", ac->errstr);
     }
     else if(!nchan_worker_exiting() && !ngx_terminate) {
-      //(an exiting worker's connections close with commands still on the way. That's expected.)
+      //normal when an exiting worker's connections close
       node_log_error(node, "got a NULL redis reply for unknown reason");
     }
     return 0;
@@ -1097,9 +1097,8 @@ static ngx_int_t start_chanhead_spooler(rdstore_channel_head_t *head) {
   }
   
   start_spooler(&head->spooler, &head->id, &head->status, &channel_buffer_complete, &nchan_store_redis, lcf, spooling_strategy, &handlers, head);
-  //Redis pubsub delivers a channel's messages in order. A get_message round trip after each one
-  // would cost Redis a script call per message, for every worker (and every generation of workers) subscribed.
-  head->spooler.live_messages_in_order = 1;
+  //no need to ask Redis for the message after a published one. it gets published too
+  head->spooler.wait_for_published = 1;
   return NGX_OK;
 }
 
@@ -1871,14 +1870,11 @@ typedef struct {
 
 static void redis_get_message_callback(redisAsyncContext *c, void *r, void *privdata);
 
-//get_message replies carry up to this many messages, one after another. Loading a channel's message
-// buffer (or any subscriber catching up) then takes a round trip per batch, not per message, so it can keep
-// up with a busy channel while Redis is slow -- otherwise the buffer can move on before it's loaded.
-// It's under NCHAN_SPOOL_FETCHMSG_MAX_TIMES, so the spooler can take a whole batch in one go.
+//messages per get_message reply, so loading a buffer is a round trip per batch, not per message.
+//keep it under NCHAN_SPOOL_FETCHMSG_MAX_TIMES
 #define REDIS_GET_MESSAGE_BATCH_SIZE 16
 
-//the reply being handled, while its first message is passed on. Requests for the messages after it are answered
-// from the rest of the reply, if they're for the same channel.
+//the reply being handled. the messages after its first are served from it
 typedef struct {
   redisReply   *reply;
   ngx_str_t    *channel_id;
@@ -1888,8 +1884,9 @@ static redis_get_message_batch_t get_message_batch = {NULL, NULL, 0};
 
 static ngx_int_t nchan_store_async_get_message_send(redis_nodeset_t *ns, void *pd) {
   redis_get_message_data_t           *d = pd;
-  //input:  keys: [], values: [namespace, channel_id, msg_time, msg_tag, no_msgid_order, create_channel_ttl]
+  //input:  keys: [], values: [namespace, channel_id, msg_time, msg_tag, no_msgid_order, create_channel_ttl, batch_size]
   //output: result_code, msg_ttl, msg_time, msg_tag, prev_msg_time, prev_msg_tag, message, content_type, eventsource_event, channel_subscriber_count
+  //        followed by up to batch_size - 1 more messages
   if(nodeset_ready(ns)) {
     redis_node_t *node = nodeset_node_find_by_channel_id(ns, d->channel_id);
     node_command_time_start(node, NCHAN_REDIS_CMD_CHANNEL_GET_MESSAGE);
@@ -1943,12 +1940,11 @@ static void redis_get_message_callback(redisAsyncContext *ac, void *r, void *pri
     switch(reply->element[0]->integer) {
       case 200: //ok
         if(msg_from_redis_get_message_reply(&msg, &cmsg, &content_type, &eventsource_event, reply, 1) == NGX_OK) {
-          redis_get_message_batch_t prev_batch = get_message_batch;
           get_message_batch.reply = reply;
           get_message_batch.channel_id = d->channel_id;
           get_message_batch.next_offset = 11; //after the first message and the subscriber count
           d->callback(MSG_FOUND, &msg, d->privdata);
-          get_message_batch = prev_batch;
+          get_message_batch.reply = NULL;
         }
         break;
       case 403: //channel not found
@@ -1979,9 +1975,7 @@ static int get_message_from_batch(ngx_str_t *channel_id, nchan_msg_id_t *msg_id,
   ngx_str_t                  content_type;
   ngx_str_t                  eventsource_event;
   
-  if(reply == NULL || (size_t )offset + 8 >= reply->elements
-   || channel_id->len != get_message_batch.channel_id->len
-   || ngx_memcmp(channel_id->data, get_message_batch.channel_id->data, channel_id->len) != 0) {
+  if(reply == NULL || (size_t )offset + 8 >= reply->elements || !nchan_ngx_str_match(channel_id, get_message_batch.channel_id)) {
     return 0;
   }
   //is the next message in the batch the one after msg_id?
@@ -2412,9 +2406,8 @@ static ngx_int_t redis_publish_message_send(redis_nodeset_t *nodeset, void *pd) 
     return NGX_ERROR;
   }
   if(!ngx_buf_in_memory(buf) && !d->shared_msg) {
-    //a publisher's request body is kept in a persistent file for stores that keep their messages in files
-    // (see nchan_http_publisher_handler). Redis has its own copy now, and nothing else would delete it.
-    // (Publishing the same body to more channels still reads it through the open fd.)
+    //Redis has the message, and nothing else deletes the request body's file (see nchan_http_publisher_handler).
+    //publishing it to more channels still works through the open fd
     ngx_delete_file(buf->file->name.data);
   }
   return NGX_OK;
@@ -2677,20 +2670,12 @@ static ngx_int_t redis_store_callback_on_connected_handler(redis_nodeset_t *ns, 
   return NGX_OK;
 }
 
-//call cb once this location's Redis is ready, or once max_wait has passed (with NGX_ERROR).
-//A max_wait of 0 uses the upstream's nchan_redis_retry_commands_max_wait.
+//call cb once this location's Redis is ready, or with NGX_ERROR after max_wait (0 for nchan_redis_retry_commands_max_wait)
 ngx_int_t redis_store_callback_on_connected(nchan_loc_conf_t *cf, ngx_msec_t max_wait, callback_pt cb, void *privdata) {
   redis_nodeset_t                  *ns = nodeset_find(&cf->redis);
   redis_connected_callback_data_t  *d;
   
-  if(ns == NULL) {
-    return NGX_ERROR;
-  }
-  if(nodeset_ready(ns)) {
-    cb(NGX_OK, NULL, privdata);
-    return NGX_OK;
-  }
-  if((d = ngx_alloc(sizeof(*d), ngx_cycle->log)) == NULL) {
+  if(ns == NULL || (d = ngx_alloc(sizeof(*d), ngx_cycle->log)) == NULL) {
     return NGX_ERROR;
   }
   d->cb = cb;

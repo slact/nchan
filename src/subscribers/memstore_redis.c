@@ -105,8 +105,7 @@ static ngx_int_t sub_respond_message(ngx_int_t status, void *ptr, sub_data_t* d)
     }
     else if(lastid->time != 0 && msg->prev_id.time != 0
      && (msg->prev_id.time != lastid->time || msg->prev_id.tag.fixed[0] != lastid->tag.fixed[0])) {
-      //this message doesn't follow the last one we have: Redis's message buffer moved on while it was being loaded,
-      // and the ones in between are gone. Don't keep a buffer with a hole in it.
+      //doesn't follow the last one: Redis's buffer moved on while it was being loaded. don't keep the hole
       memstore_chanhead_messages_delete(d->chanhead);
     }
     memstore_ensure_chanhead_is_ready(d->chanhead, 1);

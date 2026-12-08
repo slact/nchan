@@ -144,7 +144,7 @@ ngx_int_t memstore_ipc_subscriber_keepalive_renew(subscriber_t *sub) {
 }
 
 static ngx_int_t sub_destroy(ngx_int_t status, void *ptr, sub_data_t *d) {
-  //a keepalive renewal can re-arm the timer after a dequeue. It must not outlive the subscriber.
+  //a keepalive renewal may have re-armed it after the dequeue
   if(d->timeout_ev.timer_set) {
     ngx_del_timer(&d->timeout_ev);
   }

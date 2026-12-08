@@ -46,11 +46,10 @@ extern nchan_store_t *nchan_store;
 
 extern int nchan_stub_status_enabled;
 extern int nchan_redis_stats_enabled;
-
-//set while a gracefully exiting worker should keep running for its remaining subscribers (nchan_keep_subscribers_on_reload).
-//it's set in advance, so that nothing winds down between the start of the shutdown and nchan noticing it.
-extern ngx_flag_t nchan_worker_linger;
 extern ngx_flag_t global_redis_enabled;
+
+//set while an exiting worker keeps running for its subscribers (nchan_keep_subscribers_on_reload)
+extern ngx_flag_t nchan_worker_linger;
 #define nchan_worker_exiting() ((ngx_exiting || ngx_quit) && !nchan_worker_linger)
 
 ngx_int_t nchan_stub_status_handler(ngx_http_request_t *r);
