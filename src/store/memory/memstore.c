@@ -679,7 +679,7 @@ static ngx_flag_t                 keep_subscribers_on_reload = 0;
 static ngx_event_t                linger_timer;
 static ngx_int_t                  linger_heap_trim_subscribers = NGX_MAX_INT_T_VALUE;
 static time_t                     linger_heap_trim_time = 0;
-static ngx_atomic_uint_t          linger_checked_generation = 0;
+static ngx_atomic_uint_t          linger_checked_generation = (ngx_atomic_uint_t )-1; //none yet
 
 static int memstore_chanhead_reachable_after_reload(memstore_channel_head_t *ch, uint32_t *fingerprints, ngx_int_t fingerprint_count) {
   redis_nodeset_t   *ns;
@@ -737,9 +737,9 @@ static void memstore_linger_disconnect_unreachable_subscribers(void) {
   }
   
   if(disconnected > 0) {
-    nchan_log_notice("disconnected %i subscriber%s new messages can't reach after the reload", disconnected, disconnected == 1 ? "" : "s");
+    nchan_log_notice("disconnected %i subscriber%s new messages can't reach anymore", disconnected, disconnected == 1 ? "" : "s");
   }
-  nchan_log_notice("keeping %i subscriber%s connected after reload", kept, kept == 1 ? "" : "s");
+  nchan_log_notice("keeping %i subscriber%s connected", kept, kept == 1 ? "" : "s");
 }
 
 static void memstore_linger_trim_messages(void) {
@@ -786,10 +786,35 @@ static int memstore_generation_done_lingering(void) {
   return 1;
 }
 
+static int memstore_nginx_upgraded(void) {
+  //after a binary upgrade (USR2), the pid file names the new nginx's master
+  ngx_core_conf_t   *ccf = (ngx_core_conf_t *) ngx_get_conf(ngx_cycle->conf_ctx, ngx_core_module);
+  u_char             buf[NGX_INT64_LEN + 2];
+  ngx_fd_t           fd;
+  ssize_t            n;
+  ngx_pid_t          pid;
+  
+  if((fd = ngx_open_file(ccf->pid.data, NGX_FILE_RDONLY, NGX_FILE_OPEN, 0)) == NGX_INVALID_FILE) {
+    return 0;
+  }
+  n = ngx_read_fd(fd, buf, sizeof(buf));
+  ngx_close_file(fd);
+  while(n > 0 && (buf[n - 1] == LF || buf[n - 1] == CR)) {
+    n--;
+  }
+  if(n <= 0 || (pid = ngx_atoi(buf, n)) == NGX_ERROR || pid == getppid()) {
+    return 0;
+  }
+  return !(kill(pid, 0) == -1 && ngx_errno == NGX_ESRCH);
+}
+
 static int memstore_nginx_shutting_down(void) {
-  //no newer worker generation is running (and a failed reload doesn't count)
+  //no newer worker generation is running (and a failed reload doesn't count), and no newer nginx either
   ngx_int_t    newest = shdata->newest_procslot_range;
-  return newest == memstore_procslot_offset || shdata->procslot_range[newest].workers_alive == 0;
+  if(newest != memstore_procslot_offset && shdata->procslot_range[newest].workers_alive > 0) {
+    return 0;
+  }
+  return !memstore_nginx_upgraded();
 }
 
 static void memstore_linger_timer_handler(ngx_event_t *ev) {
@@ -811,7 +836,7 @@ static void memstore_linger_timer_handler(ngx_event_t *ev) {
   }
   
   if(shdata->generation != linger_checked_generation) {
-    //reloaded (again). maybe to different Redis servers
+    //reloaded or upgraded, or reloaded again since. maybe to different Redis servers
     memstore_linger_disconnect_unreachable_subscribers();
   }
   
