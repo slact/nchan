@@ -2154,7 +2154,7 @@ static int node_discover_slaves_from_info_reply(redis_node_t *node, redisReply *
   for(i=0; i<n; i++) {
     nchan_redis_ip_range_t *matched = node_ip_blacklisted(node->nodeset, &rcp[i]);
     if(matched) {
-      nodeset_log_notice(node->nodeset, "Skipping slave node %V blacklisted by %V", &rcp->hostname, &matched->str);
+      nodeset_log_notice(node->nodeset, "Skipping slave node %V blacklisted by %V", &rcp[i].hostname, &matched->str);
     }
     else {
       node_discover(node, &rcp[i], REDIS_NODE_ROLE_SLAVE);
