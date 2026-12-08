@@ -281,9 +281,11 @@ static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_las
       spl->handlers->use(spl, spl->handlers_privdata);
     }
     
-    if(after_published_msg && spl->live_messages_in_order && newspool->msg_status == MSG_INVALID) {
+    if(after_published_msg && spl->live_messages_in_order && newspool->msg_status == MSG_INVALID
+     && !(new_id.time < spl->prev_msg_id.time || (new_id.time == spl->prev_msg_id.time && new_id.tag.fixed[0] < spl->prev_msg_id.tag.fixed[0]))) {
       //the message was just published, and the next one will arrive the same way, after it. Asking the store
-      // for the message after it would only say it's not there yet.
+      // for the message after it would only say it's not there yet. (Unless it arrived late, after a newer
+      // one had already gone by.)
       newspool->msg_status = MSG_EXPECTED;
     }
     
@@ -936,6 +938,26 @@ static ngx_int_t spooler_respond_message(channel_spooler_t *self, nchan_msg_t *m
   subscriber_pool_t         *spool;
   //ngx_int_t                  responded_subs = 0;
   
+  
+  if(self->fetching_strategy != NCHAN_SPOOL_PASSTHROUGH && self->live_messages_in_order && msg->prev_id.time > 0 && msg->id.tagcount == 1) {
+    //Spools here don't ask the store for the message after the one they just got, they wait for it to be
+    // published. But one can arrive late (Redis sends large messages by key, to be fetched), or not at all,
+    // and then spools are left waiting for a message that has already gone by. They fetch it now.
+    nchan_msg_id_t   oldest = NCHAN_OLDEST_MSGID;
+    srdata.min = oldest;
+    srdata.max = msg->prev_id;
+    srdata.multi = 1;
+    srdata.overflow = NULL;
+    srdata.msg = msg;
+    srdata.n = 0;
+    rbtree_conditional_walk(&self->spoolseed, (rbtree_walk_conditional_callback_pt )collect_spool_range_callback, &srdata);
+    while((spool = spoolcollector_unwind_nextspool(&srdata)) != NULL) {
+      if(spool->msg_status == MSG_EXPECTED) {
+        spool->msg_status = MSG_INVALID;
+        spool_fetch_msg(spool);
+      }
+    }
+  }
   
   //While the channel's buffer is still being loaded (from Redis), its spools fetch from it once it's complete.
   // Handing them loaded messages now could give a subscriber a message whose successor is trimmed from the
