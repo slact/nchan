@@ -289,11 +289,19 @@ static void receive_unsubscribed(ngx_int_t sender, unsubscribed_data_t *d) {
     if(head->sub_count == 0) {
       chanhead_gc_add(head, "received UNSUBSCRIBED over ipc, sub_count == 0");
     }
-    else {
+    else if(head->ipc_sub_released) {
       //Subscribers arrived after this chanhead told the owner it didn't need the subscription anymore.
-      // Nothing would be forwarded to them from now on, so subscribe again.
+      // Nothing would be forwarded to them from now on, so subscribe again, starting over like a new chanhead
+      // (the owner counts these subscribers and this reference to its shared data again).
+      if(head->shared) {
+        ngx_atomic_fetch_add(&head->shared->sub_count, -(head->sub_count - head->internal_sub_count));
+        ngx_atomic_fetch_add(&head->shared->internal_sub_count, -head->internal_sub_count);
+        ngx_atomic_fetch_add(&head->shared->gc.outside_refcount, -1);
+        head->shared = NULL;
+      }
       memstore_ensure_chanhead_is_ready(head, 1);
     }
+    head->ipc_sub_released = 0;
   }
   else {
     ERR("makes no sense...");
@@ -949,6 +957,7 @@ static void receive_subscriber_keepalive(ngx_int_t sender, sub_keepalive_data_t 
     else if(head->sub_count == 0) {
       if(ngx_time() - head->last_subscribed_local > MEMSTORE_IPC_SUBSCRIBER_TIMEOUT) {
         d->reply_action = KA_REPLY_NORENEW;
+        head->ipc_sub_released = 1;
         DBG("No subscribers lately. Time... to die.");
       }
       else {

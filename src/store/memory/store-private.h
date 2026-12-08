@@ -77,6 +77,7 @@ struct memstore_channel_head_s {
   unsigned                        stub:1;
   unsigned                        shutting_down:1;
   unsigned                        meta:1;
+  unsigned                        ipc_sub_released:1; //told the owner it no longer needs to forward messages here
   
   uint8_t                         msg_buffer_complete; //must be a byte because we need to reference it in the spooler
   
