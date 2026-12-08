@@ -2,14 +2,15 @@
 #define NCHAN_STATS_H
 #include <nchan_module.h>
 
-#define nchan_stats_global_incr(counter_name, count) \
-  __nchan_stats_global_incr(offsetof(nchan_stats_global_t, counter_name), count)
+#define nchan_stats_global_incr(counter_name, count) do { \
+  nchan_stats_global_t *__stats = __nchan_stats_global(); \
+  if(__stats) ngx_atomic_fetch_add(&__stats->counter_name, count); \
+} while(0)
   
-#define nchan_stats_worker_incr(counter_name, count) \
-  __nchan_stats_worker_incr(offsetof(nchan_stats_worker_t, counter_name), count)
-
-void __nchan_stats_global_incr(off_t offset, int count);
-void __nchan_stats_worker_incr(off_t offset, int count);
+#define nchan_stats_worker_incr(counter_name, count) do { \
+  nchan_stats_worker_t *__stats = __nchan_stats_worker(); \
+  if(__stats) ngx_atomic_fetch_add(&__stats->counter_name, count); \
+} while(0)
   
 typedef struct {
   //These must all be ngx_atomic_uint_t
@@ -35,6 +36,9 @@ typedef struct {
   nchan_stats_worker_t worker[NGX_MAX_PROCESSES];
   nchan_stats_global_t global;
 } nchan_stats_t;
+
+nchan_stats_global_t *__nchan_stats_global(void); //NULL if stats are disabled
+nchan_stats_worker_t *__nchan_stats_worker(void);
 
 ngx_int_t nchan_stats_init_postconfig(ngx_conf_t *cf, int enable);
 ngx_int_t nchan_stats_init_worker(ngx_cycle_t *cycle);
