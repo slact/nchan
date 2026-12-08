@@ -226,6 +226,10 @@ static void receive_subscribe_reply(ngx_int_t sender, subscribe_data_t *d) {
       head->foreign_owner_ipc_sub = d->subscriber;
     }
     
+    //If this chanhead was subscribed before, nothing published since then was forwarded to it, and its spools
+    // still waiting for the message after their last one would wait forever. Have them ask the owner again
+    // once it's ready.
+    spooler_catch_up(&head->spooler);
     memstore_ready_chanhead_unless_stub(head);
   }
   
@@ -284,6 +288,11 @@ static void receive_unsubscribed(ngx_int_t sender, unsubscribed_data_t *d) {
     //gc if no subscribers
     if(head->sub_count == 0) {
       chanhead_gc_add(head, "received UNSUBSCRIBED over ipc, sub_count == 0");
+    }
+    else {
+      //Subscribers arrived after this chanhead told the owner it didn't need the subscription anymore.
+      // Nothing would be forwarded to them from now on, so subscribe again.
+      memstore_ensure_chanhead_is_ready(head, 1);
     }
   }
   else {
