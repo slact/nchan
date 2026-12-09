@@ -893,7 +893,7 @@ static void ping_command_callback(redisAsyncContext *ac, void *rep, void *privda
 static void node_ping_event(ngx_event_t *ev) {
   redis_node_t       *node = ev->data;
   redis_nodeset_t    *ns = node->nodeset;
-  if(!ev->timedout || ngx_exiting || ngx_quit)
+  if(!ev->timedout || nchan_worker_exiting())
     return;
   
   node_log_debug(node, "node ping event");
@@ -919,7 +919,7 @@ static void node_ping_event(ngx_event_t *ev) {
 static void node_command_timeout_check_event(ngx_event_t *ev) {
   redis_node_t       *node = ev->data;
   redis_nodeset_t    *ns = node->nodeset;
-  if(!ev->timedout || ngx_exiting || ngx_quit)
+  if(!ev->timedout || nchan_worker_exiting())
     return;
   
   long long prev_sent = node->timeout.prev_sent;
@@ -1109,7 +1109,7 @@ error:
 }
 
 static void nodeset_cluster_check_event(ngx_event_t *ev) {
-  if(!ev->timedout || ngx_exiting || ngx_quit)
+  if(!ev->timedout || nchan_worker_exiting())
     return;
   
   redis_nodeset_t    *ns = ev->data;
@@ -1939,7 +1939,7 @@ static void redis_nginx_unexpected_disconnect_event_handler(const redisAsyncCont
       //which_ctx = "unknown";
     }
     
-    if(node->state >= REDIS_NODE_READY && !ngx_exiting && !ngx_quit) {
+    if(node->state >= REDIS_NODE_READY && !nchan_worker_exiting()) {
       if(ac->err) {
         node_log_error(node, "connection lost: %s.", ac->errstr);
       }
@@ -3003,9 +3003,11 @@ static void nodeset_onready_expire_event(ngx_event_t *ev) {
 }
 
 ngx_int_t nodeset_callback_on_ready(redis_nodeset_t *ns, ngx_int_t (*cb)(redis_nodeset_t *, void *), void *pd) {
+  return nodeset_callback_on_ready_max_wait(ns, ns->settings.retry_commands_max_wait, cb, pd);
+}
+
+ngx_int_t nodeset_callback_on_ready_max_wait(redis_nodeset_t *ns, ngx_msec_t max_wait, ngx_int_t (*cb)(redis_nodeset_t *, void *), void *pd) {
   nodeset_onready_callback_t *ncb;
-  
-  ngx_msec_t max_wait = ns->settings.retry_commands_max_wait;
   
   if(ns->status == REDIS_NODESET_READY) {
     cb(ns, pd);
@@ -3479,6 +3481,11 @@ ngx_int_t nodeset_connect_all(void) {
   nchan_stats_worker_incr(redis_unhealthy_upstreams, redis_nodeset_count);
   for(i=0; i<redis_nodeset_count; i++) {
     ns = &redis_nodeset[i];
+    //set up while parsing the config, with the previous cycle's log. that's freed after a reload
+    ns->status_check_ev.log = ngx_cycle->log;
+    ns->cluster.check_ev.log = ngx_cycle->log;
+    ns->node_stats.cleanup_timer.log = ngx_cycle->log;
+    ns->chanhead_reaper.timer.log = ngx_cycle->log;
     nodeset_connect(ns);
   }
   return NGX_OK;
@@ -3505,6 +3512,31 @@ ngx_int_t nodeset_destroy_all(void) {
   }
   redis_nodeset_count = 0;
   return NGX_OK;
+}
+
+//identifies the Redis servers and namespace a nodeset's channels live in, so different configurations can be compared
+uint32_t nodeset_fingerprint(redis_nodeset_t *ns) {
+  uint32_t      crc;
+  ngx_str_t   **url;
+  ngx_crc32_init(crc);
+  if(ns->settings.namespace) {
+    ngx_crc32_update(&crc, ns->settings.namespace->data, ns->settings.namespace->len);
+  }
+  for(url = nchan_list_first(&ns->urls); url != NULL; url = nchan_list_next(url)) {
+    ngx_crc32_update(&crc, (u_char *)" ", 1);
+    ngx_crc32_update(&crc, (*url)->data, (*url)->len);
+  }
+  ngx_crc32_final(crc);
+  return crc;
+}
+
+ngx_int_t nodeset_fingerprints(uint32_t *fingerprints, ngx_int_t max) {
+  int                      i;
+  ngx_int_t                n = 0;
+  for(i=0; i<redis_nodeset_count && n<max; i++) {
+    fingerprints[n++] = nodeset_fingerprint(&redis_nodeset[i]);
+  }
+  return n;
 }
 
 ngx_int_t nodeset_each(void (*cb)(redis_nodeset_t *, void *), void *privdata) {

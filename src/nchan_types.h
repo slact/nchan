@@ -21,6 +21,7 @@ typedef enum {
 //on with the declarations
 typedef struct {
   size_t                          shm_size;
+  ngx_flag_t                      keep_subscribers_on_reload;
   ngx_msec_t                      redis_fakesub_timer_interval;
   size_t                          redis_publish_message_msgkey_size;
 #if (NGX_ZLIB)

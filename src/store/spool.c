@@ -219,7 +219,7 @@ static subscriber_pool_t *get_spool(channel_spooler_t *spl, nchan_msg_id_t *id) 
   return spool;
 }
 
-static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_last_id) {
+static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_last_id, uint8_t wait_for_published) {
   subscriber_pool_t      *newspool;
   channel_spooler_t      *spl = spool->spooler;
   
@@ -279,6 +279,10 @@ static ngx_int_t spool_nextmsg(subscriber_pool_t *spool, nchan_msg_id_t *new_las
     
     if(newspool->non_internal_sub_count > 0 && spl->handlers->use != NULL) {
       spl->handlers->use(spl, spl->handlers_privdata);
+    }
+    
+    if(wait_for_published && newspool->msg_status == MSG_INVALID) {
+      newspool->msg_status = MSG_EXPECTED;
     }
     
     if(newspool->sub_count > 0) {
@@ -347,14 +351,14 @@ static ngx_int_t spool_fetch_msg_callback(ngx_int_t code, nchan_msg_t *msg, fetc
       spool->msg = msg;
       spool_respond_general(spool, spool->msg, 0, NULL, 0);
       
-      spool_nextmsg(spool, &msg->id);      
+      spool_nextmsg(spool, &msg->id, 0);      
       break;
     
     case MSG_EXPECTED:
       // ♫ It's gonna be the future soon ♫
       if(spool->id.time == NCHAN_NTH_MSGID_TIME) {
         //wait for message in the NEWEST_ID spool
-        spool_nextmsg(spool, &latest_msg_id); 
+        spool_nextmsg(spool, &latest_msg_id, 0); 
       }
       else {
         spool->msg_status = findmsg_status;
@@ -928,10 +932,31 @@ static ngx_int_t spooler_respond_status(channel_spooler_t *self, nchan_msg_id_t 
 static ngx_int_t spooler_respond_message(channel_spooler_t *self, nchan_msg_t *msg) {
   spooler_respond_data_t     srdata;
   subscriber_pool_t         *spool;
+  uint8_t                    wait_for_next = 0;
   //ngx_int_t                  responded_subs = 0;
   
   
-  if(self->fetching_strategy != NCHAN_SPOOL_PASSTHROUGH) {
+  if(self->fetching_strategy != NCHAN_SPOOL_PASSTHROUGH && self->wait_for_published) {
+    //wait for the next message, unless this one came late (Redis sends big ones by key, to be fetched)
+    wait_for_next = self->prev_msg_id.tagcount == 0 || nchan_compare_msgids(&msg->id, &self->prev_msg_id) >= 0;
+    //spools still waiting for a message older than this one missed it. fetch it
+    srdata.min = oldest_msg_id;
+    srdata.max = msg->prev_id;
+    srdata.multi = 1;
+    srdata.overflow = NULL;
+    srdata.msg = msg;
+    srdata.n = 0;
+    rbtree_conditional_walk(&self->spoolseed, (rbtree_walk_conditional_callback_pt )collect_spool_range_callback, &srdata);
+    while((spool = spoolcollector_unwind_nextspool(&srdata)) != NULL) {
+      if(spool->msg_status == MSG_EXPECTED) {
+        spool->msg_status = MSG_INVALID;
+        spool_fetch_msg(spool);
+      }
+    }
+  }
+  
+  //spools fetch from a buffer still being loaded once it's complete. handing them its messages now could skip some
+  if(self->fetching_strategy != NCHAN_SPOOL_PASSTHROUGH && *self->channel_buffer_complete) {
     srdata.min = msg->prev_id;
     srdata.max = msg->id;
     srdata.multi = msg->id.tagcount;
@@ -958,13 +983,13 @@ static ngx_int_t spooler_respond_message(channel_spooler_t *self, nchan_msg_t *m
       if(msg->id.tagcount > NCHAN_FIXED_MULTITAG_MAX) {
         assert(spool->id.tag.allocd != msg->id.tag.allocd);
       }
-      spool_nextmsg(spool, &msg->id);
+      spool_nextmsg(spool, &msg->id, wait_for_next);
     }
   }
   spool = get_spool(self, &latest_msg_id);
   if(spool->sub_count > 0 && *self->channel_buffer_complete) {
     spool_respond_general(spool, msg, 0, NULL, 0);
-    spool_nextmsg(spool, &msg->id);
+    spool_nextmsg(spool, &msg->id, wait_for_next);
   }
 
   nchan_copy_msg_id(&self->prev_msg_id, &msg->id, NULL);

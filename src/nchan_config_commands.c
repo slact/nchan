@@ -293,6 +293,13 @@ static ngx_command_t  nchan_commands[] = {
     offsetof(nchan_main_conf_t, shm_size),
     NULL } ,
 
+  { ngx_string("nchan_keep_subscribers_on_reload"),
+    NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+    ngx_conf_set_flag_slot,
+    NGX_HTTP_MAIN_CONF_OFFSET,
+    offsetof(nchan_main_conf_t, keep_subscribers_on_reload),
+    NULL } ,
+
   { ngx_string("nchan_permessage_deflate_compression_level"),
     NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
     nchan_conf_deflate_compression_level_directive,

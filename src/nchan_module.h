@@ -46,6 +46,11 @@ extern nchan_store_t *nchan_store;
 
 extern int nchan_stub_status_enabled;
 extern int nchan_redis_stats_enabled;
+extern ngx_flag_t global_redis_enabled;
+
+//set while an exiting worker keeps running for its subscribers (nchan_keep_subscribers_on_reload)
+extern ngx_flag_t nchan_worker_linger;
+#define nchan_worker_exiting() ((ngx_exiting || ngx_quit) && !nchan_worker_linger)
 
 ngx_int_t nchan_stub_status_handler(ngx_http_request_t *r);
 ngx_int_t nchan_pubsub_handler(ngx_http_request_t *r);

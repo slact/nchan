@@ -650,7 +650,7 @@ int nchan_get_rest_of_line_in_cstr(const char *cstr, const char *line_start, ngx
   const char *end = cur + strlen(cur);
   
   while(cur && cur < end) {
-    char *first = strstr(cstr, line_start);
+    const char *first = strstr(cstr, line_start);
     if(!first) { //not found at all
       if(rest) rest->len = 0;
       return 0;

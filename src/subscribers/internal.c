@@ -120,6 +120,9 @@ ngx_int_t internal_subscriber_destroy(subscriber_t *sub) {
     subscriber_debug_remove(sub);
 #endif
     fsub->destroy(NGX_OK, NULL, fsub->privdata);
+    if(fsub->timeout_ev.timer_set) {
+      ngx_del_timer(&fsub->timeout_ev);
+    }
     nchan_free_msg_id(&sub->last_msgid);
     ngx_free(fsub);
   }
@@ -139,6 +142,9 @@ static ngx_int_t internal_release(subscriber_t *sub, uint8_t nodestroy) {
   if(nodestroy == 0 && fsub->awaiting_destruction == 1 && sub->reserved == 0) {
     DBG("%p (%V) free", sub, fsub->sub.name);
     fsub->destroy(NGX_OK, NULL, fsub->privdata);
+    if(fsub->timeout_ev.timer_set) {
+      ngx_del_timer(&fsub->timeout_ev);
+    }
     nchan_free_msg_id(&sub->last_msgid);
     ngx_free(fsub);
     return NGX_ABORT;

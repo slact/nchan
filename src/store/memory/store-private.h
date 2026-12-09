@@ -51,6 +51,9 @@ struct memstore_channel_head_s {
   ngx_atomic_int_t                sub_count;
   ngx_int_t                       internal_sub_count;
   time_t                          last_subscribed_local;
+  time_t                          catchup_sec; //oldest message times read past this second and the one before
+  time_t                          catchup_min; // (workers kept after a reload don't trim what's being read)
+  time_t                          catchup_prev_min;
 
 #if MEMSTORE_CHANHEAD_RESERVE_DEBUG
   nchan_list_t                    reserved;
@@ -77,6 +80,7 @@ struct memstore_channel_head_s {
   unsigned                        stub:1;
   unsigned                        shutting_down:1;
   unsigned                        meta:1;
+  unsigned                        ipc_sub_released:1; //told the owner it no longer needs to forward messages here
   
   uint8_t                         msg_buffer_complete; //must be a byte because we need to reference it in the spooler
   
@@ -115,15 +119,34 @@ struct nchan_reloading_channel_s {
 };
 
 #define NCHAN_INVALID_SLOT           -1
+#define NCHAN_LINGER_UNREPORTED      -1
+#define MEMSTORE_MAX_REDIS_FINGERPRINTS 128
+
+typedef struct {
+  //each worker generation gets a contiguous range of procslots, indexed by its start
+  ngx_atomic_int_t                   workers_alive;
+  ngx_atomic_int_t                   linger_done;
+} memstore_procslot_range_t;
+
+typedef struct {
+  //per procslot, for workers kept running after a reload (nchan_keep_subscribers_on_reload)
+  ngx_atomic_int_t                   pid;
+  ngx_atomic_int_t                   subscribers; //NCHAN_LINGER_UNREPORTED until the worker reports them
+} memstore_procslot_linger_t;
 
 typedef struct {
   nchan_reloading_channel_t         *rlch;
   ngx_atomic_int_t                   procslot[NGX_MAX_PROCESSES];
+  memstore_procslot_range_t          procslot_range[NGX_MAX_PROCESSES];
+  memstore_procslot_linger_t         procslot_linger[NGX_MAX_PROCESSES];
+  ngx_atomic_int_t                   newest_procslot_range; //where the latest worker generation's procslots start
+  //the Redis servers and namespaces the latest configuration uses (see nodeset_fingerprint)
+  ngx_atomic_int_t                   redis_fingerprint_count;
+  uint32_t                           redis_fingerprints[MEMSTORE_MAX_REDIS_FINGERPRINTS];
   ngx_atomic_int_t                   max_workers;
   ngx_atomic_int_t                   old_max_workers;
   ngx_atomic_int_t                   total_active_workers;
   ngx_atomic_int_t                   current_active_workers;
-  ngx_atomic_int_t                   reloading;
   ngx_atomic_uint_t                  generation;
   ngx_atomic_uint_t                  subscriber_info_response_id;
   
@@ -156,6 +179,7 @@ ngx_int_t memstore_ensure_chanhead_is_ready(memstore_channel_head_t *head, uint8
 ngx_int_t memstore_ready_chanhead_unless_stub(memstore_channel_head_t *head);
 void memstore_fakesub_add(memstore_channel_head_t *head, ngx_int_t n);
 ngx_int_t memstore_chanhead_messages_gc(memstore_channel_head_t *ch);
+ngx_int_t memstore_chanhead_messages_delete(memstore_channel_head_t *ch);
 
 
 #if FAKESHARD

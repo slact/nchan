@@ -90,6 +90,7 @@ struct channel_spooler_s {
   spooler_event_ll_t         *spooler_dependent_events;
   spooler_fetching_strategy_t fetching_strategy;
   unsigned                    publish_events:1;
+  unsigned                    wait_for_published:1; //don't fetch the message after a published one, it gets published too
   unsigned                    running:1;
   unsigned                    want_to_stop:1;
   

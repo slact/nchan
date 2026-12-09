@@ -226,6 +226,8 @@ static void receive_subscribe_reply(ngx_int_t sender, subscribe_data_t *d) {
       head->foreign_owner_ipc_sub = d->subscriber;
     }
     
+    //if this chanhead was subscribed before, its waiting spools missed what was published meanwhile
+    spooler_catch_up(&head->spooler);
     memstore_ready_chanhead_unless_stub(head);
   }
   
@@ -240,7 +242,7 @@ static void receive_subscribe_chanhead_release(ngx_int_t sender, subscribe_data_
   memstore_chanhead_release(d->owner_chanhead, "interprocess subscribe");
 }
 static void receive_subscribe_chanhead_nevermind_release(ngx_int_t sender, subscribe_data_t *d) {
-  ERR("release & nevermind the %V", &d->shm_chid);
+  ERR("release & nevermind the %V", d->shm_chid);
   memstore_channel_head_t      *head;
   head = nchan_memstore_find_chanhead(d->shm_chid);
   if(head == NULL || head != d->owner_chanhead) {
@@ -285,6 +287,17 @@ static void receive_unsubscribed(ngx_int_t sender, unsubscribed_data_t *d) {
     if(head->sub_count == 0) {
       chanhead_gc_add(head, "received UNSUBSCRIBED over ipc, sub_count == 0");
     }
+    else if(head->ipc_sub_released) {
+      //subscribers arrived after we released the owner's subscription. start over, like a new chanhead
+      if(head->shared) {
+        ngx_atomic_fetch_add(&head->shared->sub_count, -(head->sub_count - head->internal_sub_count));
+        ngx_atomic_fetch_add(&head->shared->internal_sub_count, -head->internal_sub_count);
+        ngx_atomic_fetch_add(&head->shared->gc.outside_refcount, -1);
+        head->shared = NULL;
+      }
+      memstore_ensure_chanhead_is_ready(head, 1);
+    }
+    head->ipc_sub_released = 0;
   }
   else {
     ERR("makes no sense...");
@@ -315,7 +328,7 @@ static void receive_publish_status(ngx_int_t sender, publish_code_data_t *d) {
   memstore_channel_head_t       *chead;
   
   if((chead = nchan_memstore_find_chanhead(d->shm_chid)) == NULL) {
-    if(ngx_exiting || ngx_quit) {
+    if(nchan_worker_exiting()) {
       ERR("can't find chanhead for id %V, but it's okay.", d->shm_chid);
     }
     else {
@@ -347,7 +360,7 @@ ngx_int_t memstore_ipc_send_publish_notice(ngx_int_t dst, ngx_str_t *chid, ngx_i
 static void receive_publish_notice(ngx_int_t sender, publish_code_data_t *d) {
   memstore_channel_head_t       *chead;
   if((chead = nchan_memstore_find_chanhead(d->shm_chid)) == NULL) {
-    if(ngx_exiting || ngx_quit) {
+    if(nchan_worker_exiting()) {
       ERR("can't find chanhead for id %V, but it's okay.", d->shm_chid);
     }
     else {
@@ -919,17 +932,14 @@ static void receive_subscriber_keepalive(ngx_int_t sender, sub_keepalive_data_t 
       d->reply_action = KA_REPLY_UNHOOK_NORENEW;
     }
     else if(head->status != READY && head->status != STUBBED) {
-      if(head->status == WAITING && head->foreign_owner_ipc_sub == NULL) {
-        //wrong-status head. don't renew, get rid of this chanhead
-        nchan_memstore_publish_generic(head, NULL, NGX_HTTP_SERVICE_UNAVAILABLE, NULL);
-        nchan_memstore_force_delete_channel(d->shm_chid, NULL, NULL);
-        d->reply_action = KA_REPLY_UNHOOK_NORENEW;
+      //wrong-status head. kick out its subscribers and drop this subscription.
+      //not the owner, so it can't delete the channel. d->shm_chid is already freed too
+      nchan_memstore_publish_generic(head, NULL, NGX_HTTP_SERVICE_UNAVAILABLE, NULL);
+      if(head->foreign_owner_ipc_sub == d->ipc_sub) {
+        //the owner dequeues it and tells us we're unsubscribed, and this chanhead gets gc'd as usual
+        d->reply_action = KA_REPLY_NORENEW;
       }
       else {
-        //something's gone extra weird. 
-        //kick out these subs, delete chanhead... just in case
-        nchan_memstore_publish_generic(head, NULL, NGX_HTTP_SERVICE_UNAVAILABLE, NULL);
-        nchan_memstore_force_delete_channel(d->shm_chid, NULL, NULL);
         d->reply_action = KA_REPLY_UNHOOK_NORENEW;
       }
     }
@@ -943,6 +953,7 @@ static void receive_subscriber_keepalive(ngx_int_t sender, sub_keepalive_data_t 
     else if(head->sub_count == 0) {
       if(ngx_time() - head->last_subscribed_local > MEMSTORE_IPC_SUBSCRIBER_TIMEOUT) {
         d->reply_action = KA_REPLY_NORENEW;
+        head->ipc_sub_released = 1;
         DBG("No subscribers lately. Time... to die.");
       }
       else {

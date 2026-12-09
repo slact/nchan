@@ -51,17 +51,17 @@ static ngx_int_t initialize_shm(ngx_shm_zone_t *zone, void *data) {
   return NGX_OK;
 }
 
-void __nchan_stats_global_incr(off_t offset, int count) {
+nchan_stats_global_t *__nchan_stats_global(void) {
   if(!stats_enabled || !shstats) {
-    return;
+    return NULL;
   }
-  ngx_atomic_fetch_add((ngx_atomic_uint_t *)((char *)&shstats->global + offset), count);
+  return &shstats->global;
 }
-void __nchan_stats_worker_incr(off_t offset, int count) {
+nchan_stats_worker_t *__nchan_stats_worker(void) {
   if(!stats_enabled || !shstats) {
-    return;
+    return NULL;
   }
-  ngx_atomic_fetch_add((ngx_atomic_uint_t *)((char *)&shstats->worker[ngx_process_slot] + offset), count);
+  return &shstats->worker[ngx_process_slot];
 }
 
 ngx_int_t nchan_stats_get_all(nchan_stats_worker_t *worker, nchan_stats_global_t *global) {
