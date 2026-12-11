@@ -1,4 +1,5 @@
 #include "nchan_list.h"
+#include <assert.h>
 
  /*
   * Regular boring unoptimized doubly linked list.
@@ -104,10 +105,7 @@ nchan_list_el_t  *el, *head = list->head;
   return (void *)&el[1];
 }
 
-ngx_int_t nchan_list_remove(nchan_list_t *list, void *el_data) {
-  
-  nchan_list_el_t  *el = (nchan_list_el_t *)el_data - 1;
-  
+static void nchan_list_unlink_el(nchan_list_t *list, nchan_list_el_t *el) {
   if(el->prev) 
     el->prev->next = el->next;
   
@@ -121,12 +119,33 @@ ngx_int_t nchan_list_remove(nchan_list_t *list, void *el_data) {
     list->tail = el->prev;
   list->n--;
   
+  el->prev = NULL;
+  el->next = NULL;
+}
+
+ngx_int_t nchan_list_remove(nchan_list_t *list, void *el_data) {
+  
+  nchan_list_el_t  *el = (nchan_list_el_t *)el_data - 1;
+  
+  nchan_list_unlink_el(list, el);
+  
   if(list->pool)
     ngx_pfree(list->pool, el);
   else
     ngx_free(el);
   
   return NGX_OK;
+}
+
+//remove an element from a list (without a pool) but don't free it yet. It must be freed later with nchan_list_free_unlinked()
+ngx_int_t nchan_list_unlink(nchan_list_t *list, void *el_data) {
+  assert(list->pool == NULL);
+  nchan_list_unlink_el(list, (nchan_list_el_t *)el_data - 1);
+  return NGX_OK;
+}
+
+void nchan_list_free_unlinked(void *el_data) {
+  ngx_free((nchan_list_el_t *)el_data - 1);
 }
 
 ngx_int_t nchan_list_empty(nchan_list_t *list) {

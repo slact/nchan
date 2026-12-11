@@ -1464,6 +1464,10 @@ static void node_remove_peer(redis_node_t *node, redis_node_t *peer) {
   }
 }
 
+static void node_free_unlinked(void *node) {
+  nchan_list_free_unlinked(node);
+}
+
 ngx_int_t nodeset_node_destroy(redis_node_t *node) {
   redisAsyncContext *ac;
   redisContext      *c;
@@ -1486,7 +1490,12 @@ ngx_int_t nodeset_node_destroy(redis_node_t *node) {
   }
   
   redis_node_stats_destroy(node);
-  nchan_list_remove(&node->nodeset->nodes, node);
+  
+  //If this was called from a hiredis callback of one of this node's contexts, redisAsyncFree() was deferred and hiredis will
+  //still run the pending callbacks (with a NULL reply) after we return. Those callbacks use the node, so don't free its memory
+  //right now. Take it out of the list and free it from a timer, when we're no longer inside any hiredis callback.
+  nchan_list_unlink(&node->nodeset->nodes, node);
+  nchan_add_oneshot_timer(node_free_unlinked, node, 0);
   
   return NGX_OK;
 }
