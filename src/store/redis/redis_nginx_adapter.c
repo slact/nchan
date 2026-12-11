@@ -128,6 +128,9 @@ void redis_nginx_cleanup(void *privdata) {
         redis_nginx_del_write(privdata);
       }
       ngx_close_connection(connection);
+      //the fd is closed now. hiredis calls this cleanup first and then runs the remaining callbacks and redisFree(),
+      //which would close the same fd number again. By then it can belong to a different, newly opened connection.
+      ac->c.fd = REDIS_INVALID_FD;
     } else {
       ngx_free_connection(connection);
     }
