@@ -568,10 +568,9 @@ static bool cmp_to_msg(cmp_ctx_t *cmp, nchan_msg_t *msg, nchan_compressed_msg_t 
   int32_t     ttl;
   int32_t     compression;
   //ttl 
-  if(!cmp_read_int(cmp, &ttl)) {
+  if(!cmp_read_int(cmp, &ttl) || ttl < 0) {
     return cmp_err(cmp);
   }
-  assert(ttl >= 0);
   if(ttl == 0) {
     ttl++; // less than a second left for this message... give it a second's lease on life
   }
@@ -837,7 +836,6 @@ static void redis_subscriber_callback(redisAsyncContext *c, void *r, void *privd
     }
     else if(CHECK_REPLY_STR(el)) {
       uint32_t    array_sz;
-      unsigned    chid_present = 0;
       ngx_str_t   extracted_channel_id;
       unsigned    msgbuf_size_changed = 0;
       int64_t     msgbuf_size = 0;
@@ -882,7 +880,10 @@ static void redis_subscriber_callback(redisAsyncContext *c, void *r, void *privd
           }
           
           if(ngx_strmatch(&msg_type, "msg")) {
-            assert(array_sz >= 9 + msgbuf_size_changed + chid_present);
+            if(array_sz < 9 + msgbuf_size_changed) {
+              node_log_error(node, "invalid msg message from redis: expected at least %d elements, got %d", 9 + msgbuf_size_changed, array_sz);
+              return;
+            }
             if(chanhead && cmp_to_msg(&cmp, &msg, &cmsg, &content_type, &eventsource_event)) {
               //ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0, "got msg %V", msgid_to_str(&msg));
               nchan_store_publish_generic(chid, chanhead ? chanhead->redis.nodeset : nodeset, &msg, 0, NULL);
@@ -892,7 +893,10 @@ static void redis_subscriber_callback(redisAsyncContext *c, void *r, void *privd
             }
           }
           else if(ngx_strmatch(&msg_type, "msgkey")) {
-            assert(array_sz == 4 + msgbuf_size_changed + chid_present);
+            if(array_sz != 4 + msgbuf_size_changed) {
+              node_log_error(node, "invalid msgkey message from redis: expected %d elements, got %d", 4 + msgbuf_size_changed, array_sz);
+              return;
+            }
             if(chanhead != NULL) {
               uint64_t              msgtag;
               nchan_msg_id_t        msgid;
@@ -1028,7 +1032,7 @@ static void redis_subscriber_callback(redisAsyncContext *c, void *r, void *privd
   }
   
   else {
-    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0, "Unexpected PUBSUB message %s", reply->element[0]);
+    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0, "Unexpected PUBSUB message %s", reply->element[0]->str);
     redisEchoCallback(c,r,privdata);
   }
 }
@@ -1354,15 +1358,13 @@ static void redisChannelKeepaliveCallback(redisAsyncContext *c, void *vr, void *
     return;
   }
   
-  if(!redisReplyOk(c, reply)) {
+  if(!redisReplyOk(c, reply) || !CHECK_REPLY_INT(reply)) {
     node_log_error(node, "bad channel keepalive reply for channel %V", &head->id);
     if(!head->keepalive_timer.timer_set) {
       ngx_add_timer(&head->keepalive_timer, head->keepalive_interval);
     }
     return;
   }
-
-  assert(CHECK_REPLY_INT(reply));
   
   redis_update_channel_keepalive_timer(head, reply->integer);
 }
@@ -1793,7 +1795,10 @@ static ngx_int_t msg_from_redis_get_message_reply(nchan_msg_t *msg, nchan_compre
       ERR("invalid ttl integer value in msg response from redis");
       return NGX_ERROR;
     }
-    assert(ttl >= 0);
+    if(ttl < 0) {
+      ERR("negative ttl value in msg response from redis");
+      return NGX_ERROR;
+    }
     if(ttl == 0)
       ttl++; // less than a second left for this message... give it a second's lease on life
     
