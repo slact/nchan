@@ -302,6 +302,29 @@ static void ipc_write_handler(ngx_event_t *ev) {
   }
 }
 
+//discard any alerts already buffered in our own inbound pipe before we start
+//reading from it. Such alerts can only have been written there before this
+//process existed -- either by this worker process' predecessor in the same
+//slot (if it just crashed and got respawned), or leftover from before a
+//config reload. Either way, their payloads may contain pointers into a
+//previous incarnation's private memory, which is unsafe for us to dereference.
+static void ipc_drain_stale_alerts(ngx_socket_t fd, ngx_log_t *log) {
+  ipc_alert_t   alert;
+  ssize_t       n;
+  int           discarded = 0;
+
+  for(;;) {
+    n = read(fd, &alert, sizeof(alert));
+    if(n <= 0) {
+      break;
+    }
+    discarded++;
+  }
+  if(discarded > 0) {
+    ngx_log_error(NGX_LOG_WARN, log, 0, "nchan IPC: discarded %d stale alert%s left over from a previous worker in this slot", discarded, discarded == 1 ? "" : "s");
+  }
+}
+
 ngx_int_t ipc_register_worker(ipc_t *ipc, ngx_cycle_t *cycle) {
   int                    i;    
   ngx_connection_t      *c;
@@ -318,6 +341,8 @@ ngx_int_t ipc_register_worker(ipc_t *ipc, ngx_cycle_t *cycle) {
     
     if(i==ngx_process_slot) {
       //set up read connection
+      ipc_drain_stale_alerts(proc->pipe[0], cycle->log);
+      
       c = ngx_get_connection(proc->pipe[0], cycle->log);
       c->data = ipc;
       
