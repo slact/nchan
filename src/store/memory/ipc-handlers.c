@@ -229,15 +229,34 @@ static void receive_subscribe_reply(ngx_int_t sender, subscribe_data_t *d) {
     memstore_ready_chanhead_unless_stub(head);
   }
   
-  str_shm_free(d->shm_chid);
   if(d->owner_chanhead) {
+    // receive_subscribe_chanhead_release() needs d->shm_chid to still be valid
+    // (to look up and verify the owner chanhead before touching it), so it is
+    // responsible for freeing it itself. Don't free it here.
     ipc_cmd(subscribe_chanhead_release, sender, d);
+  }
+  else {
+    str_shm_free(d->shm_chid);
   }
 }
 
 static void receive_subscribe_chanhead_release(ngx_int_t sender, subscribe_data_t *d) {
-  DBG("release the %V", &d->owner_chanhead->id);
-  memstore_chanhead_release(d->owner_chanhead, "interprocess subscribe");
+  memstore_channel_head_t      *head;
+  head = nchan_memstore_find_chanhead(d->shm_chid);
+  if(head == NULL || head != d->owner_chanhead) {
+    // The chanhead d->owner_chanhead points to is gone, or isn't the one we expect --
+    // most likely because this worker crashed and was restarted since it sent out the
+    // original subscribe reply this release is answering. d->owner_chanhead is a raw
+    // pointer into a previous incarnation of this worker's memory and must not be
+    // dereferenced.
+    ERR("wrong or missing chanhead on receive_subscribe_chanhead_release (expected %p, got %p) -- possibly caused by this worker restarting", d->owner_chanhead, head);
+    str_shm_free(d->shm_chid);
+    return;
+  }
+
+  DBG("release the %V", &head->id);
+  memstore_chanhead_release(head, "interprocess subscribe");
+  str_shm_free(d->shm_chid);
 }
 static void receive_subscribe_chanhead_nevermind_release(ngx_int_t sender, subscribe_data_t *d) {
   ERR("release & nevermind the %V", &d->shm_chid);
@@ -245,6 +264,7 @@ static void receive_subscribe_chanhead_nevermind_release(ngx_int_t sender, subsc
   head = nchan_memstore_find_chanhead(d->shm_chid);
   if(head == NULL || head != d->owner_chanhead) {
     ERR("wrong chanhead on receive_subscribe_chanhead_nevermind_release ( expected %p, got %p)", d->owner_chanhead, head);
+    str_shm_free(d->shm_chid);
     return;
   }
   
