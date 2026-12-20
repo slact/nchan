@@ -23,6 +23,7 @@ typedef struct {
   memstore_channel_head_t      *multi_chanhead;
   memstore_multi_t             *multi;
   ngx_int_t                     n;
+  ngx_int_t                     mirrored_sub_count;
 } sub_data_t;
 
 /*
@@ -56,6 +57,16 @@ static ngx_int_t sub_dequeue(ngx_int_t status, void *ptr, sub_data_t* d) {
   DBG("%p dequeued (%p %V %i) %V", d->multi->sub, d->multi_chanhead, &d->multi_chanhead->id, d->n, &d->multi->id);
   d->multi_chanhead->status = WAITING;
   d->multi_chanhead->multi_subscribers_pending++;
+  if(d->mirrored_sub_count != 0) {
+    //the multi-channel subscribers mirrored onto the target channel are
+    //no longer represented there once this internal subscriber is gone.
+    //Remove exactly the count this subscriber added: subscribers that
+    //already left the multi-channel have been subtracted via
+    //NCHAN_SUB_MULTI_NOTIFY_ADDSUB, and any that leave later will no
+    //longer find this subscriber to notify.
+    change_sub_count(d->target_chanhead, -d->mirrored_sub_count);
+    d->mirrored_sub_count = 0;
+  }
   d->multi->sub = NULL;
   
   return NGX_OK;
@@ -124,6 +135,7 @@ static ngx_int_t sub_respond_status(ngx_int_t status, void *ptr, sub_data_t *d) 
 
 static ngx_int_t sub_notify_handler(ngx_int_t code, void *data, sub_data_t *d) {
   if(code == NCHAN_SUB_MULTI_NOTIFY_ADDSUB) {
+    d->mirrored_sub_count += (ngx_int_t )data;
     change_sub_count(d->target_chanhead, (ngx_int_t )data);
   }
   else if(code == NCHAN_NOTICE_SUBSCRIBER_INFO_REQUEST) {
@@ -166,6 +178,7 @@ subscriber_t *memstore_multi_subscriber_create(memstore_channel_head_t *chanhead
   target_ch->spooler.fn->add(&target_ch->spooler, sub);
   
   multi_subs = chanhead->shared->sub_count;
+  d->mirrored_sub_count = multi_subs;
 
   change_sub_count(target_ch, multi_subs);
   
